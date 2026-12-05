@@ -33,4 +33,8 @@ class MacroDaily(
 
     @Column(name = "received_at", nullable = false)
     val receivedAt: Instant,
+
+    // CNN 공포탐욕이 준 구간 글자. 다른 시리즈와 seed로 넣은 과거 행은 비어 있다
+    @Column(name = "rating")
+    val rating: String? = null,
 ) : BaseEntity()

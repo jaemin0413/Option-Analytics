@@ -51,6 +51,10 @@ class StockDaily(
 
     val vwap: Double?,
 
+    // all 응답의 거래량이고 분할만 반영된다. 비어 있을 수 있다
+    @Column(name = "volume_adj")
+    var volumeAdj: Long? = null,
+
     @Column(name = "received_at", nullable = false)
     val receivedAt: Instant,
 ) : BaseEntity()

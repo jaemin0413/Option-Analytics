@@ -28,26 +28,58 @@ class StockBarCollector(
     private val universeService: UniverseService,
     private val jobRunner: JobRunner,
 ) {
-    private data class Bars(val raw: Map<Pair<String, LocalDate>, JsonNode>, val adjusted: Map<Pair<String, LocalDate>, Double>)
+    private data class Bars(val raw: Map<Pair<String, LocalDate>, JsonNode>, val adjusted: Map<Pair<String, LocalDate>, JsonNode>)
 
-    // 매일 수집하는 거
-    fun collectSession(context: RunContext, previous: LocalDate, closeAt: Instant?) {
-        // 날짜만 보내면 Alpaca가 그날 뉴욕 자정까지로 읽어서, 다음 날 아침 수집이 무료 구독의 최근 SIP 제한(403)에 걸린다
+    // 매일 수집하는 거. 수익률을 다시 쌓아야 할 종목을 돌려준다
+    fun collectSession(context: RunContext, previous: LocalDate, closeAt: Instant?): List<String> {
+        // 날짜만 보내면 Alpaca가 그날 뉴욕 자정까지로 읽어서, 다음 날 아침 수집이 무료 구독의 최근 SIP 제한에 걸려 403이 난다
         val end = closeAt?.toString() ?: context.session.toString()
         val symbols = universeService.symbols()
+        val changed = mutableListOf<String>()
         context.symbolsTotal = symbols.size
         symbols.chunked(CHUNK).forEach { chunk ->
             jobRunner.isolated(context, chunk.first() + "+") {
                 val bars = fetch(context, chunk, previous, end)
                 val drifted = jobRunner.inTransaction(context) { store(context, chunk, previous, bars) }
-                drifted.forEach { symbol -> refreshAdjusted(context, symbol, end) }
+                drifted.forEach { symbol ->
+                    refreshAdjusted(context, symbol, end)
+                    changed += symbol
+                }
             }
+        }
+        changed += collectLateSymbols(context, previous)
+        return changed
+    }
+
+    // 새로 편입된 종목은 첫 봉이 늦으니 과거 봉을 받는다
+    private fun collectLateSymbols(context: RunContext, previous: LocalDate): List<String> {
+        val received = mutableListOf<String>()
+        jobRunner.isolated(context, "HISTORY:LATE") {
+            val firstDates = stockDailyRepository.findFirstBars().associate { it.symbol to it.firstDate }
+            val late = lateSymbols(universeService.symbols(), firstDates)
+            if (late.isEmpty()) return@isolated
+            context.addNote("과거 봉 받을 종목 ${late.size}개")
+            collectHistory(context, firstDates.values.min(), previous, late)
+            received += late
+        }
+        return received
+    }
+
+    // 저장된 값 중 volume_adj가 빈 종목의 이력을 다시 받아 채운다
+    fun fillVolumeAdj(context: RunContext) {
+        val end = context.session.toString()
+        stockDailyRepository.findSymbolsWithoutVolumeAdj().forEach { symbol ->
+            jobRunner.isolated(context, "VOLUME_ADJ:$symbol") { refreshAdjusted(context, symbol, end) }
         }
     }
 
     // 초기수집용
-    fun collectHistory(context: RunContext, start: LocalDate, end: LocalDate) {
-        val symbols = universeService.symbols() + listOf("SPY", "TLT")
+    fun collectHistory(
+        context: RunContext,
+        start: LocalDate,
+        end: LocalDate,
+        symbols: List<String> = universeService.symbols() + listOf("SPY", "TLT"),
+    ) {
         val distinct = symbols.distinct()
         context.symbolsTotal += distinct.size
         distinct.chunked(CHUNK).forEach { chunk ->
@@ -62,7 +94,7 @@ class StockBarCollector(
     private fun fetch(context: RunContext, symbols: List<String>, start: LocalDate, end: String): Bars {
         val files = mutableListOf<RawFile>()
         val raw = mutableMapOf<Pair<String, LocalDate>, JsonNode>()
-        val adjusted = mutableMapOf<Pair<String, LocalDate>, Double>()
+        val adjusted = mutableMapOf<Pair<String, LocalDate>, JsonNode>()
         val params = mapOf(
             "symbols" to symbols.joinToString(","),
             "timeframe" to "1Day",
@@ -81,7 +113,7 @@ class StockBarCollector(
                         if (adjustment == "raw") {
                             raw[symbol to date] = bar
                         } else {
-                            adjusted[symbol to date] = bar.path("c").asDouble()
+                            adjusted[symbol to date] = bar
                         }
                     }
                 }
@@ -103,7 +135,8 @@ class StockBarCollector(
             .associateBy { it.symbol to it.sessionDate }
         val drifted = mutableSetOf<String>()
         val added = bars.raw.mapNotNull { (key, bar) ->
-            val adjusted = bars.adjusted[key] ?: return@mapNotNull null
+            val adjustedBar = bars.adjusted[key] ?: return@mapNotNull null
+            val adjusted = adjustedBar.path("c").asDouble()
             val found = existing[key]
             if (found != null) {
                 if (abs(found.closeAdj - adjusted) > found.closeAdj * ADJUST_TOLERANCE) drifted += key.first
@@ -121,6 +154,7 @@ class StockBarCollector(
                 volume = bar.path("v").asLong(),
                 tradeCount = bar.longOrNull("n"),
                 vwap = bar.doubleOrNull("vw"),
+                volumeAdj = adjustedBar.longOrNull("v"),
                 receivedAt = context.startedAt,
             )
         }
@@ -130,10 +164,10 @@ class StockBarCollector(
     }
 
     // 종가 달라졌으면 이력을 받아와서 수정함
-    private fun refreshAdjusted(context: RunContext, symbol: String, end: String) {
+    fun refreshAdjusted(context: RunContext, symbol: String, end: String) {
         val rows = stockDailyRepository.findBySymbolOrderBySessionDate(symbol)
         val first = rows.firstOrNull()?.sessionDate ?: return
-        val adjusted = mutableMapOf<LocalDate, Double>()
+        val adjusted = mutableMapOf<LocalDate, JsonNode>()
         alpacaClient.forEachPage(
             context,
             "stock_bars_refresh",
@@ -151,23 +185,38 @@ class StockBarCollector(
             json.path("bars").path(symbol).forEach { bar ->
                 val date = bar.etDateOrNull("t")
                 if (date != null) {
-                    adjusted[date] = bar.path("c").asDouble()
+                    adjusted[date] = bar
                 }
             }
         }
         jobRunner.inTransaction(context) {
             for (row in rows) {
-                val closeAdj = adjusted[row.sessionDate]
-                if (closeAdj != null) {
-                    row.closeAdj = closeAdj
+                val bar = adjusted[row.sessionDate]
+                if (bar != null) {
+                    row.closeAdj = bar.path("c").asDouble()
+                    row.volumeAdj = bar.longOrNull("v")
                 }
             }
             stockDailyRepository.saveAll(rows)
         }
     }
 
-    private companion object {
-        const val CHUNK = 100
-        const val ADJUST_TOLERANCE = 1e-5
+    companion object {
+        private const val CHUNK = 100
+        private const val ADJUST_TOLERANCE = 1e-5
+
+        // 저장된 가장 이른 날짜가 기준이다. 첫 봉이 그보다 일주일 넘게 늦은 종목만 고른다
+        // shortcut: 부트스트랩 시작일을 따로 저장하지 않고 저장된 가장 이른 날짜로 대신함, 설정값이 생기면 그걸로 바꾼다
+        // shortcut: 상장한 지 얼마 안 된 종목은 매일 다시 요청됨, 사용자가 받아들였다
+        fun lateSymbols(symbols: List<String>, firstDates: Map<String, LocalDate>): List<String> {
+            if (firstDates.isEmpty()) return emptyList()
+            val limit = firstDates.values.min().plusDays(LATE_DAYS)
+            return symbols.filter { symbol ->
+                val first = firstDates[symbol]
+                first != null && first.isAfter(limit)
+            }
+        }
+
+        private const val LATE_DAYS = 7L
     }
 }

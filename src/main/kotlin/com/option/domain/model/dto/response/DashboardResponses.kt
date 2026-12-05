@@ -1,179 +1,164 @@
 package com.option.domain.model.dto.response
 
 import com.option.domain.market.entity.EventCalendar
+import com.option.domain.market.entity.Instrument
+import com.option.domain.market.util.MarketTime
+import com.option.domain.market.util.SessionCalendar
 import com.option.domain.market.vo.EventType
-import com.option.domain.model.vo.SentimentComponent
-import com.option.domain.model.entity.HypothesisSignal
-import com.option.domain.model.entity.MarketSentiment
+import com.option.domain.market.vo.SymbolGroup
+import com.option.domain.model.calculator.RiskCalculator
+import com.option.domain.model.calculator.ta.Grade
+import com.option.domain.model.calculator.ta.TaScoreCalculator
+import com.option.domain.model.entity.MarketRisk
 import com.option.domain.model.entity.Publication
-import com.option.domain.model.entity.TickerDailyMetric
-import com.option.domain.model.vo.Horizon
-import com.option.domain.model.vo.Signal
+import com.option.domain.model.entity.TaScore
+import com.option.domain.model.service.PublishService
+import com.option.domain.model.vo.FearGreedRating
+import com.option.domain.model.vo.ResultOutcome
+import com.option.domain.model.vo.RiskIndicator
+import io.swagger.v3.oas.annotations.media.Schema
 import java.time.Instant
 import java.time.LocalDate
 
 data class PublicationResponse(
     val publicationId: Long,
     val baseSession: LocalDate,
+    @Schema(description = "다음 거래일. 달력에 없으면 null")
+    val targetSession: LocalDate?,
+    @Schema(description = "기준일에서 5거래일 뒤")
+    val targetSession5: LocalDate?,
     val publishedAt: Instant?,
+    @Schema(description = "다음 발표 예정 시각")
+    val nextPublishAt: Instant?,
     val modelVersion: String,
 ) {
     companion object {
-        fun from(publication: Publication) = PublicationResponse(
-            publication.publicationId!!,
-            publication.sessionDate,
-            publication.publishedAt,
-            publication.modelVersion,
-        )
-    }
-}
-
-data class RangeResponse(
-    val iv: Double?,
-    val ivExpiry: LocalDate?,
-    val fallback: Boolean?,
-    val width: Double?,
-    val low: Double?,
-    val high: Double?,
-    val rvWidth: Double?,
-)
-
-data class ConcentrationResponse(
-    val expiry: LocalDate?,
-    val maxPain: Double?,
-    val callWall: Double?,
-    val putWall: Double?,
-)
-
-data class GexResponse(
-    val weekly: Double?,
-    val monthly: Double?,
-    val allExpiries: Double?,
-    val regime: String,
-    val official: Boolean,
-    val contracts: Int?,
-    val contractMissingRate: Double?,
-    val oiMissingRate: Double?,
-    val atmMissing: Boolean?,
-    val byStrike: Map<String, Double>?,
-)
-
-data class PcrResponse(
-    val volume: Double?,
-    val openInterest: Double?,
-    val volumeWeek: Double?,
-    val openInterestWeek: Double?,
-    val percentile: Double?,
-)
-
-data class TickerMetricResponse(
-    val symbol: String,
-    val baseSession: LocalDate,
-    val targetSession: LocalDate,
-    val weekTargetSession: LocalDate,
-    val baseClose: Double?,
-    val oiAsOfDate: LocalDate?,
-    val oiDelayDays: Int?,
-    val dayRange: RangeResponse,
-    val weekRange: RangeResponse,
-    val weekly: ConcentrationResponse,
-    val monthly: ConcentrationResponse,
-    val gex: GexResponse,
-    val pcr: PcrResponse,
-    val dayEvent: Boolean,
-    val weekEvent: Boolean,
-) {
-    companion object {
-        fun from(metric: TickerDailyMetric, includeStrikes: Boolean = false) = TickerMetricResponse(
-            symbol = metric.symbol,
-            baseSession = metric.baseSession,
-            targetSession = metric.targetSession,
-            weekTargetSession = metric.weekTargetSession,
-            baseClose = metric.baseClose,
-            oiAsOfDate = metric.oiAsOfDate,
-            oiDelayDays = metric.oiDelayDays,
-            dayRange = range(
-                close = metric.baseClose,
-                iv = metric.dayIv,
-                expiry = metric.dayIvExpiry,
-                fallback = metric.dayIvFallback,
-                width = metric.dayWidth,
-                rvWidth = metric.dayRvWidth,
-            ),
-            weekRange = range(
-                close = metric.baseClose,
-                iv = metric.weekIv,
-                expiry = metric.weekIvExpiry,
-                fallback = metric.weekIvFallback,
-                width = metric.weekWidth,
-                rvWidth = metric.weekRvWidth,
-            ),
-            weekly = ConcentrationResponse(
-                expiry = metric.maxpainExpiry,
-                maxPain = metric.maxpainStrike,
-                callWall = metric.callWallStrike,
-                putWall = metric.putWallStrike,
-            ),
-            monthly = ConcentrationResponse(
-                expiry = metric.monthlyExpiry,
-                maxPain = metric.monthlyMaxpainStrike,
-                callWall = metric.monthlyCallWallStrike,
-                putWall = metric.monthlyPutWallStrike,
-            ),
-            gex = GexResponse(
-                weekly = metric.gexWeekly,
-                monthly = metric.gexMonthly,
-                allExpiries = metric.gexAll,
-                regime = when {
-                    metric.gexWeekly == null -> "NO_DATA"
-                    metric.gexWeekly >= 0 -> "DAMPENING"
-                    else -> "AMPLIFYING"
-                },
-                official = metric.gexOfficial,
-                contracts = metric.gexContracts,
-                contractMissingRate = metric.gexContractMissingRate,
-                oiMissingRate = metric.gexOiMissingRate,
-                atmMissing = metric.gexAtmMissing,
-                byStrike = if (includeStrikes) metric.gexDetail?.byStrike else null,
-            ),
-            pcr = PcrResponse(metric.pcrVolume, metric.pcrOi, metric.pcrVolumeWeek, metric.pcrOiWeek, metric.pcrPercentile),
-            dayEvent = metric.dayEvent,
-            weekEvent = metric.weekEvent,
-        )
-
-        private fun range(
-            close: Double?,
-            iv: Double?,
-            expiry: LocalDate?,
-            fallback: Boolean?,
-            width: Double?,
-            rvWidth: Double?,
-        ): RangeResponse {
-            return RangeResponse(
-                iv = iv,
-                ivExpiry = expiry,
-                fallback = fallback,
-                width = width,
-                low = if (close != null && width != null) close - width else null,
-                high = if (close != null && width != null) close + width else null,
-                rvWidth = rvWidth,
+        // 다음 발표는 다음 거래일이 기준일이라 그다음 거래일 21시 KST에 나온다
+        fun of(publication: Publication, calendar: SessionCalendar): PublicationResponse {
+            val window = TaScoreCalculator.eventWindow(calendar, publication.sessionDate)
+            val target = window.firstOrNull()
+            val nextDay = if (target == null) null else calendar.next(target)
+            val nextPublishAt = if (nextDay == null) null else nextDay.atTime(PublishService.PUBLISH_TIME).atZone(MarketTime.KST).toInstant()
+            return PublicationResponse(
+                publicationId = publication.publicationId!!,
+                baseSession = publication.sessionDate,
+                targetSession = target,
+                targetSession5 = window.getOrNull(4),
+                publishedAt = publication.publishedAt,
+                nextPublishAt = nextPublishAt,
+                modelVersion = publication.modelVersion,
             )
         }
     }
 }
 
-data class SignalResponse(
-    val hypothesis: String,
-    val horizon: Horizon,
-    val targetSession: LocalDate,
-    val signal: Signal,
-    val inputValue: Double?,
+data class CategoryResponse(
+    val id: String,
+    val value: Double?,
 ) {
     companion object {
-        fun from(signal: HypothesisSignal) =
-            SignalResponse(signal.hypothesis, signal.horizon, signal.targetSession, signal.signal, signal.inputValue)
+        // 범주 8개를 TaRules.CATEGORIES 순서로
+        fun of(row: TaScore): List<CategoryResponse> = listOf(
+            CategoryResponse("trend", row.trend),
+            CategoryResponse("momentum", row.momentum),
+            CategoryResponse("volatility", row.volatility),
+            CategoryResponse("volume", row.volume),
+            CategoryResponse("levels", row.levels),
+            CategoryResponse("positioning", row.positioning),
+            CategoryResponse("options", row.options),
+            CategoryResponse("market", row.market),
+        )
     }
 }
+
+// TA 점수 행 한 줄과 종목 정보. 오늘 시장 카드와 종목 상세가 같은 모양이다
+data class SummaryResponse(
+    val symbol: String,
+    val name: String?,
+    val group: SymbolGroup,
+    val close: Double?,
+    val grade: Grade,
+    val score: Double,
+    val raw: Double,
+    val factor: Double,
+    val valid: Int,
+    val up: Int,
+    val neutral: Int,
+    val down: Int,
+    val split: Boolean,
+    val calibration: String,
+    val events: List<EventType>,
+    val categories: List<CategoryResponse>,
+) {
+    companion object {
+        fun of(row: TaScore, instrument: Instrument, close: Double?) = SummaryResponse(
+            symbol = row.symbol,
+            name = instrument.name,
+            group = instrument.symbolGroup,
+            close = close,
+            grade = row.grade,
+            score = row.score,
+            raw = row.rawScore,
+            factor = row.factor,
+            valid = row.validCount,
+            up = row.upCount,
+            neutral = row.neutralCount,
+            down = row.downCount,
+            split = row.split,
+            calibration = row.calibVersion,
+            events = row.events,
+            categories = CategoryResponse.of(row),
+        )
+    }
+}
+
+data class JudgedResponse(
+    val grade: Grade,
+    val score: Double,
+    val categories: List<CategoryResponse>,
+) {
+    companion object {
+        fun of(row: TaScore) = JudgedResponse(row.grade, row.score, CategoryResponse.of(row))
+    }
+}
+
+data class GradeChangeResponse(
+    val symbol: String,
+    val name: String?,
+    val group: SymbolGroup,
+    val prior: JudgedResponse,
+    val current: JudgedResponse,
+) {
+    companion object {
+        fun of(instrument: Instrument, prior: TaScore, current: TaScore) =
+            GradeChangeResponse(instrument.symbol, instrument.name, instrument.symbolGroup, JudgedResponse.of(prior), JudgedResponse.of(current))
+    }
+}
+
+data class ResultResponse(
+    val horizon: Int,
+    val baseSession: LocalDate,
+    val targetSession: LocalDate,
+    val grade: Grade,
+    val score: Double,
+    @Schema(description = "실제 등락, 퍼센트")
+    val actualReturn: Double,
+    val outcome: ResultOutcome,
+)
+
+data class SentimentResponse(
+    val value: Double,
+    val date: LocalDate,
+    val rating: FearGreedRating,
+)
+
+data class BreadthResponse(
+    @Schema(description = "SMA50 위 종목 비율, 퍼센트")
+    val value: Double,
+    val above: Int,
+    val available: Int,
+    val date: LocalDate,
+)
 
 data class EventResponse(
     val date: LocalDate,
@@ -190,29 +175,74 @@ data class EventResponse(
     }
 }
 
-data class SentimentResponse(
+data class RiskGroupResponse(
+    val score: Double,
+    val stage: Int,
+)
+
+data class RiskGroupsResponse(
+    val volatility: RiskGroupResponse?,
+    val credit: RiskGroupResponse?,
+)
+
+data class RiskReferenceResponse(
+    val id: String,
+    val value: Double?,
+    val date: LocalDate?,
+)
+
+data class RiskResponse(
+    val date: LocalDate,
+    val version: String,
+    @Schema(description = "0 낮음, 1 보통, 2 높음, 3 매우 높음. 자료 없음이면 null")
+    val stage: Int?,
     val score: Double?,
-    val usedCount: Int,
-    val usedBitset: Int,
-    val components: List<SentimentComponent>,
+    val groups: RiskGroupsResponse,
+    val indicators: List<RiskIndicator>,
+    val reference: List<RiskReferenceResponse>,
 ) {
     companion object {
-        fun from(sentiment: MarketSentiment) =
-            SentimentResponse(sentiment.score, sentiment.usedCount, sentiment.usedBitset, sentiment.components)
+        // 종합 단계는 저장한 값 그대로, 묶음 단계는 종합과 같은 경계로 조회 때 낸다
+        fun of(risk: MarketRisk?, date: LocalDate): RiskResponse {
+            // 위험도 행이 없는 발표는 지표 15개를 값 null로 채워 자료 없음 줄을 그리게 한다
+            if (risk == null) {
+                val scored = RiskCalculator.SCORED_IDS.map { RiskIndicator(it, null, null, null) }
+                val reference = RiskCalculator.REFERENCE_IDS.map { RiskReferenceResponse(it, null, null) }
+                return RiskResponse(date, RiskCalculator.VERSION, null, null, RiskGroupsResponse(null, null), scored, reference)
+            }
+            return RiskResponse(
+                date = date,
+                version = risk.version,
+                stage = risk.level?.ordinal,
+                score = risk.score,
+                groups = RiskGroupsResponse(group(risk.volatility), group(risk.credit)),
+                indicators = risk.indicators,
+                reference = risk.reference.map { RiskReferenceResponse(it.id, it.value, it.date) },
+            )
+        }
+
+        private fun group(score: Double?): RiskGroupResponse? {
+            val level = RiskCalculator.level(score)
+            if (score == null || level == null) return null
+            return RiskGroupResponse(score, level.ordinal)
+        }
     }
 }
 
 data class DashboardResponse(
-    val publication: PublicationResponse?,
-    val indexCards: List<TickerMetricResponse>,
-    val sectors: List<TickerMetricResponse>,
-    val sentiment: SentimentResponse?,
-    val events: List<EventResponse>,
-)
-
-data class TickerDetailResponse(
     val publication: PublicationResponse,
-    val metric: TickerMetricResponse?,
-    val signals: List<SignalResponse>,
+    @Schema(description = "SPY, QQQ, IWM, DIA. SPY가 첫 칸")
+    val indices: List<SummaryResponse>,
+    val sectors: List<SummaryResponse>,
+    @Schema(description = "직전 공개 발표와 등급이 다른 종목, 점수 변화가 큰 순")
+    val changes: List<GradeChangeResponse>,
+    @Schema(description = "등급 변화가 비교한 직전 공개 발표의 기준일. 없으면 null")
+    val changesSince: LocalDate?,
+    @Schema(description = "SPY의 가장 최근에 채점된 1일, 5일 판단")
+    val results: List<ResultResponse>,
+    val sentiment: SentimentResponse?,
+    val breadth: BreadthResponse?,
+    @Schema(description = "기준일 다음 거래일부터 5거래일 안의 거시 일정")
     val events: List<EventResponse>,
+    val risk: RiskResponse,
 )

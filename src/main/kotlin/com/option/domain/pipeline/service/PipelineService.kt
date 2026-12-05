@@ -1,8 +1,10 @@
 package com.option.domain.pipeline.service
 
 import com.option.domain.collection.service.JobRunner
+import com.option.domain.journal.service.JournalService
 import com.option.domain.market.service.TradingCalendarService
 import com.option.domain.market.util.MarketTime
+import com.option.domain.model.service.HitRateService
 import com.option.domain.model.service.PublishService
 import com.option.domain.collection.job.Job
 import com.option.domain.pipeline.job.SnapshotJob
@@ -20,6 +22,8 @@ import java.time.LocalDate
 class PipelineService(
     private val jobRunner: JobRunner,
     private val publishService: PublishService,
+    private val journalService: JournalService,
+    private val hitRateService: HitRateService,
     private val tradingCalendarService: TradingCalendarService,
     @Qualifier("backgroundExecutor") private val backgroundExecutor: TaskExecutor,
     @Qualifier("manualExecutor") private val manualExecutor: TaskExecutor,
@@ -41,7 +45,13 @@ class PipelineService(
         executor.execute { jobRunner.execute(context) }
     }
 
-    fun publish(session: LocalDate) = publishService.publish(session)
+    // 발표를 확정하고 발표 전에 저장된 판단 기록에 그 발표를 붙인다
+    fun publish(session: LocalDate) {
+        publishService.publish(session)
+        journalService.attachPublication(session)
+        // 늦게 공개된 날이 이미 계산된 과거 성적에서 빠지지 않게 한다
+        hitRateService.clearCache()
+    }
 
     private fun defaultSession(job: Job): LocalDate {
         val today = clock.instant().atZone(MarketTime.ET).toLocalDate()

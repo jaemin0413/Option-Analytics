@@ -6,6 +6,7 @@ import com.option.global.security.jwt.JwtAuthenticationFilter
 import com.option.global.security.jwt.JwtTokenProvider
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import org.springframework.http.HttpMethod
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer
 import org.springframework.security.config.http.SessionCreationPolicy
@@ -35,6 +36,8 @@ class SecurityConfig(
                 it
                     .requestMatchers(*JwtAuthenticationFilter.PUBLIC_PATHS).permitAll()
                     .requestMatchers("/actuator/**", "/swagger-ui/**", "/swagger-ui.html", "/v3/api-docs/**").permitAll()
+                    .requestMatchers(HttpMethod.GET, "/api/journals/**").authenticated()
+                    .requestMatchers(HttpMethod.GET, "/api/**").permitAll()
                     .anyRequest().authenticated()
             }
             .exceptionHandling {

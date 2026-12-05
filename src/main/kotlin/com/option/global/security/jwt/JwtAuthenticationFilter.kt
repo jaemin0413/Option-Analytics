@@ -1,6 +1,7 @@
 package com.option.global.security.jwt
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.option.global.apiPayLoad.error.AuthErrorCode
 import com.option.global.apiPayLoad.error.ErrorCode
 import com.option.global.apiPayLoad.exception.BusinessException
 import com.option.global.apiPayLoad.response.ApiResponse
@@ -32,8 +33,11 @@ class JwtAuthenticationFilter(
             val userId = jwtTokenProvider.getUserIdFromAccessToken(header.substring(BEARER.length))
             SecurityContextHolder.getContext().authentication = UsernamePasswordAuthenticationToken(userId, null, emptyList())
         } catch (e: BusinessException) {
-            writeError(response, e.errorCode)
-            return
+            // 만료나 위조 토큰은 익명으로 넘긴다, 막을지는 SecurityConfig가 정한다
+            if (e.errorCode != AuthErrorCode.EXPIRED_TOKEN && e.errorCode != AuthErrorCode.INVALID_TOKEN) {
+                writeError(response, e.errorCode)
+                return
+            }
         }
 
         filterChain.doFilter(request, response)

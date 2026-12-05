@@ -8,7 +8,7 @@ import java.time.LocalDate
 interface JournalRepository : JpaRepository<Journal, Long> {
     fun findByUserIdAndSymbolAndTargetSession(userId: Long, symbol: String, targetSession: LocalDate): Journal?
 
-    fun findByTargetSession(targetSession: LocalDate): List<Journal>
+    fun findByTargetSessionAndPublicationIdIsNull(targetSession: LocalDate): List<Journal>
 
     fun findByUserIdOrderByTargetSessionDescSymbolAsc(userId: Long, pageable: Pageable): List<Journal>
 

@@ -29,7 +29,6 @@ jobs:
           distribution: 'temurin'
           cache: 'gradle'
 
-      # 테스트 코드는 저장소에 없어서 지금은 컴파일 검사까지만 된다
       - name: Build jar
         run: |
           ./gradlew test bootJar --no-daemon
