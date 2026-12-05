@@ -71,6 +71,9 @@ alpaca:
 fred:
   api-key: ${FRED_API_KEY:}
 
+cnn:
+  user-agent: ${CNN_USER_AGENT:}
+
 finnhub:
   api-key: ${FINNHUB_API_KEY:}
 

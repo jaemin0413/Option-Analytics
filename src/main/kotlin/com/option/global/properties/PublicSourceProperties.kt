@@ -6,5 +6,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties
 data class PublicSourceProperties(
     val spdrHoldingsUrl: String = "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-spy.xlsx",
     val cboeDailyUrl: String = "https://cdn.cboe.com/data/us/options/market_statistics/daily",
+    val cboeHistoryUrl: String = "https://cdn.cboe.com/api/global/us_indices/daily_prices",
+    val cnnFearGreedUrl: String = "https://production.dataviz.cnn.io/index/fearandgreed/graphdata",
     val fedCalendarUrl: String = "https://www.federalreserve.gov/json/calendar.json",
 )

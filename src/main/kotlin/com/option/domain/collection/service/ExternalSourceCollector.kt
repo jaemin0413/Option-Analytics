@@ -16,6 +16,7 @@ import com.option.domain.market.vo.MacroSeries
 import com.option.domain.market.util.SessionCalendar
 import com.option.global.apiPayLoad.error.CollectionErrorCode
 import com.option.global.apiPayLoad.exception.BusinessException
+import com.option.global.properties.CnnProperties
 import com.option.global.properties.FinnhubProperties
 import com.option.global.properties.FredProperties
 import com.option.global.properties.PublicSourceProperties
@@ -24,6 +25,9 @@ import org.springframework.stereotype.Service
 import java.io.ByteArrayInputStream
 import java.time.LocalDate
 import java.time.YearMonth
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
 
 // 외부 소스
@@ -38,6 +42,7 @@ class ExternalSourceCollector(
     private val tradingCalendarService: TradingCalendarService,
     private val finnhubProperties: FinnhubProperties,
     private val fredProperties: FredProperties,
+    private val cnnProperties: CnnProperties,
     private val publicSourceProperties: PublicSourceProperties,
     private val objectMapper: ObjectMapper,
     private val jobRunner: JobRunner,
@@ -47,6 +52,10 @@ class ExternalSourceCollector(
         syncInstruments(context, today)
         collectFred(context, today.minusDays(FRED_DAILY_LOOKBACK_DAYS))
         jobRunner.isolated(context, "CBOE:PCR") { collectCboePcr(context, context.session) }
+        listOf(MacroSeries.VVIX, MacroSeries.SKEW, MacroSeries.VIX_9D).forEach { name ->
+            jobRunner.isolated(context, "CBOE:$name") { collectCboeHistory(context, name) }
+        }
+        jobRunner.isolated(context, "CNN:FEAR_GREED") { collectCnn(context, today) }
         jobRunner.isolated(context, "FED:FOMC") { collectFomc(context, today) }
         collectFredReleases(context, today)
         collectEarnings(context, today)
@@ -70,10 +79,14 @@ class ExternalSourceCollector(
     // vix랑 ㅎ하이일드 받기
     fun collectFred(context: RunContext, start: LocalDate) {
         if (fredProperties.apiKey.isBlank()) {
-            context.addNote("FRED 키 없음: VIX·HY·T-bill 건너뜀")
+            context.addNote("FRED 키 없음: FRED 시리즈 건너뜀")
             return
         }
-        listOf(MacroSeries.VIX, MacroSeries.HY_SPREAD, MacroSeries.TBILL_3M).forEach { series ->
+        listOf(
+            MacroSeries.VIX, MacroSeries.HY_SPREAD, MacroSeries.TBILL_3M,
+            MacroSeries.VIX_3M, MacroSeries.IG_SPREAD, MacroSeries.CCC_SPREAD, MacroSeries.T10Y3M,
+            MacroSeries.T10Y2Y, MacroSeries.NFCI, MacroSeries.STLFSI, MacroSeries.DOLLAR,
+        ).forEach { series ->
             jobRunner.isolated(context, "FRED:$series") {
                 val response = publicDataClient.get(
                     context,
@@ -103,6 +116,30 @@ class ExternalSourceCollector(
         if (value != null) {
             saveMacro(context, MacroSeries.CBOE_TOTAL_PCR, "cboe", listOf(date to value), response, date.toString())
         }
+    }
+
+    // cboe 지수 전체 이력을 받아 없는 날짜만 저장, 첫 실행이 과거분 적재다
+    fun collectCboeHistory(context: RunContext, name: String) {
+        val response = publicDataClient.get(context, "cboe_history", "${publicSourceProperties.cboeHistoryUrl}/${name}_History.csv")
+        val rows = parseCboeHistory(String(response.body, Charsets.UTF_8))
+        saveMacro(context, name, "cboe", rows, response)
+    }
+
+    // cnn 공포탐욕 최근 값, 아직 장이 안 끝난 오늘 값은 넣지 않는다
+    fun collectCnn(context: RunContext, today: LocalDate) {
+        if (cnnProperties.userAgent.isBlank()) {
+            context.addNote("CNN User-Agent 없음: 공포탐욕 건너뜀")
+            return
+        }
+        val response = publicDataClient.get(
+            context,
+            "cnn_fear_greed",
+            "${publicSourceProperties.cnnFearGreedUrl}/${today.minusDays(CNN_LOOKBACK_DAYS)}",
+            headers = mapOf("User-Agent" to cnnProperties.userAgent),
+        )
+        val parsed = parseCnnFearGreed(objectMapper.readTree(response.body)).filter { it.first.isBefore(today) }
+        val ratings = parsed.mapNotNull { row -> if (row.third == null) null else row.first to row.third!! }.toMap()
+        saveMacro(context, MacroSeries.CNN_FEAR_GREED, "cnn", parsed.map { it.first to it.second }, response, ratings = ratings)
     }
 
     // fomc 일정 저장
@@ -197,12 +234,13 @@ class ExternalSourceCollector(
         rows: List<Pair<LocalDate, Double>>,
         response: RawResponse,
         fileKey: String = series,
+        ratings: Map<LocalDate, String> = emptyMap(),
     ) {
         jobRunner.inTransaction(context) {
             rawFileRepository.save(rawFileStore.save(context, response, fileKey, 0))
             val known = macroDailyRepository.findDates(series).toSet()
             val added = rows.filter { it.first !in known }
-                .map { MacroDaily(series = series, obsDate = it.first, value = it.second, provider = provider, receivedAt = response.receivedAt) }
+                .map { MacroDaily(series = series, obsDate = it.first, value = it.second, provider = provider, receivedAt = response.receivedAt, rating = ratings[it.first]) }
             macroDailyRepository.saveAll(added)
             context.rowsWritten += added.size
         }
@@ -228,7 +266,10 @@ class ExternalSourceCollector(
 
     companion object {
         private const val MIN_HOLDINGS = 400
+        // 주간 시리즈인 NFCI와 STLFSI4도 30일이면 최소 네 번은 잡힌다
         private const val FRED_DAILY_LOOKBACK_DAYS = 30L
+        private const val CNN_LOOKBACK_DAYS = 7L
+        private val CBOE_DATE = DateTimeFormatter.ofPattern("MM/dd/yyyy")
         private const val EARNINGS_LOOKAHEAD_DAYS = 30L
         private const val FINNHUB_MAX_ROWS = 1500
         private const val CPI_RELEASE_ID = 10
@@ -275,6 +316,28 @@ class ExternalSourceCollector(
         fun parseTotalPcr(json: JsonNode): Double? = json.path("ratios")
             .firstOrNull { it.path("name").asText() == "TOTAL PUT/CALL RATIO" }
             ?.path("value")?.asText()?.toDoubleOrNull()
+
+        // 첫 줄은 머리글이고 값은 항상 마지막 열이다. VVIX와 SKEW는 한 열, VIX9D는 종가 열
+        fun parseCboeHistory(csv: String): List<Pair<LocalDate, Double>> = csv.lines().drop(1).mapNotNull { line ->
+            val cells = line.trim().split(",")
+            val value = cells.last().toDoubleOrNull()
+            val date = try {
+                LocalDate.parse(cells.first(), CBOE_DATE)
+            } catch (e: DateTimeParseException) {
+                null
+            }
+            if (date == null || value == null) null else date to value
+        }
+
+        // x는 밀리초 시각이고 y가 점수, rating이 CNN 구간 글자다
+        // shortcut: x를 UTC 날짜로 읽는다, 실호출로 시각 기준을 확인하면 고친다
+        fun parseCnnFearGreed(json: JsonNode): List<Triple<LocalDate, Double, String?>> =
+            json.path("fear_and_greed_historical").path("data").mapNotNull { node ->
+                val x = node.path("x").asLong(0)
+                val y = node.path("y")
+                val rating = node.path("rating").asText("").trim().lowercase()
+                if (x == 0L || !y.isNumber) null else Triple(Instant.ofEpochMilli(x).atZone(ZoneOffset.UTC).toLocalDate(), y.asDouble(), rating.ifEmpty { null })
+            }
 
         fun parseFomc(json: JsonNode): List<LocalDate> {
             val dates = mutableListOf<LocalDate>()
