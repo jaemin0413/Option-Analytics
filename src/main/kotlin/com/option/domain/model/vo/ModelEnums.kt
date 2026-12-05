@@ -36,8 +36,9 @@ object ModelVersions {
     const val MAXPAIN_PULL = "maxpain-pull-v1"
     const val PCR_CONTRARIAN = "pcr-contrarian-v1"
     const val IV_BACKFILL = "iv-backfill-v1"
+    const val COMPOSITE = "composite-v1"
 
-    val LIVE = listOf(EXPECTED_MOVE, GEX, PCR, SENTIMENT, MAXPAIN_PULL, PCR_CONTRARIAN).joinToString(",")
+    const val LIVE = COMPOSITE
     val BACKFILL = listOf(IV_BACKFILL, EXPECTED_MOVE, PCR, PCR_CONTRARIAN).joinToString(",")
 }
 
