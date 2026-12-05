@@ -34,4 +34,11 @@ class Publication(
 
     @Column(name = "published_at")
     var publishedAt: Instant? = null,
+
+    // 발표 때 센 시장 폭. 50일선 위 종목 수와 센 종목 수. 표본이 모자랐거나 이전 발표면 비어 있다
+    @Column(name = "breadth_above")
+    var breadthAbove: Int? = null,
+
+    @Column(name = "breadth_counted")
+    var breadthCounted: Int? = null,
 ) : BaseEntity()

@@ -150,6 +150,21 @@ class TickerDailyMetric(
     @Column(name = "pcr_percentile")
     val pcrPercentile: Double? = null,
 
+    // 30일, 60일 상수만기 ATM IV와 30일 25델타 스큐. 반올림하지 않고 저장한다
+    // 기간구조는 따로 저장하지 않고 iv30을 iv60으로 나눠서 낸다
+    @Column(name = "iv30")
+    val iv30: Double? = null,
+
+    @Column(name = "iv60")
+    val iv60: Double? = null,
+
+    @Column(name = "skew30")
+    val skew30: Double? = null,
+
+    // skew30이 직전 252개 발표 중 몇 백분위인지. 스큐 실험 투표에 쓰고 이력이 모자라면 null
+    @Column(name = "skew_percentile")
+    val skewPercentile: Double? = null,
+
     @Column(name = "day_event", nullable = false)
     val dayEvent: Boolean = false,
 
