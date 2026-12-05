@@ -1,7 +1,5 @@
 package com.option.domain.model.repository
 
-import com.option.domain.model.entity.HypothesisSignal
-import com.option.domain.model.entity.MarketSentiment
 import com.option.domain.model.entity.Publication
 import com.option.domain.model.entity.Score
 import com.option.domain.model.entity.TickerDailyMetric
@@ -112,23 +110,4 @@ interface TickerDailyMetricRepository : JpaRepository<TickerDailyMetric, Long> {
 
 interface ScoreRepository : JpaRepository<Score, Long> {
     fun findByTargetSession(session: LocalDate): List<Score>
-}
-
-interface HypothesisSignalRepository : JpaRepository<HypothesisSignal, Long> {
-    fun findByPublicationIdAndSymbol(publicationId: Long, symbol: String): List<HypothesisSignal>
-
-    @Query(
-        """
-        select s from HypothesisSignal s
-        where s.targetSession = :session and s.publicationId in (
-            select p.publicationId from Publication p
-            where p.status in (com.option.domain.model.vo.PublicationStatus.PUBLISHED,
-                               com.option.domain.model.vo.PublicationStatus.BACKFILL))
-        """,
-    )
-    fun findPublishedByTarget(session: LocalDate): List<HypothesisSignal>
-}
-
-interface MarketSentimentRepository : JpaRepository<MarketSentiment, Long> {
-    fun findByPublicationId(publicationId: Long): MarketSentiment?
 }
