@@ -51,7 +51,7 @@ object ModelVersions {
     const val COMPOSITE = "composite-v1"
 
     const val LIVE = COMPOSITE
-    val BACKFILL = listOf(IV_BACKFILL, EXPECTED_MOVE, PCR, PCR_CONTRARIAN).joinToString(",")
+    const val BACKFILL = "$COMPOSITE,$IV_BACKFILL"
 }
 
 object ScoreSubjects {
