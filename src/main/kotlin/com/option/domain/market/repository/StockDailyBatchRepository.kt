@@ -32,6 +32,7 @@ class StockDailyBatchRepository(
             ps.setLong(++i, r.volume)
             ps.setLng(++i, r.tradeCount)
             ps.setDbl(++i, r.vwap)
+            ps.setLng(++i, r.volumeAdj)
             ps.setObject(++i, r.receivedAt.atOffset(ZoneOffset.UTC))
             ps.setObject(++i, now)
             ps.setObject(++i, now)
@@ -45,9 +46,9 @@ class StockDailyBatchRepository(
     companion object {
         private const val SQL = """
             insert into stock_daily (
-                symbol, session_date, feed, open_price, high_price, low_price, close_raw, close_adj, volume, trade_count, vwap,
+                symbol, session_date, feed, open_price, high_price, low_price, close_raw, close_adj, volume, trade_count, vwap, volume_adj,
                 received_at, created_at, updated_at
-            ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
     }
 }
