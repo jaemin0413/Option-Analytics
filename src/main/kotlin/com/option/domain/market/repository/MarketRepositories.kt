@@ -15,7 +15,9 @@ interface InstrumentRepository : JpaRepository<Instrument, Long> {
     fun findTop20BySymbolStartingWithOrderBySymbol(prefix: String): List<Instrument>
 }
 
-interface MarketSessionRepository : JpaRepository<MarketSession, LocalDate>
+interface MarketSessionRepository : JpaRepository<MarketSession, LocalDate> {
+    fun findFirstByOpenAtAfterOrderBySessionDate(now: java.time.Instant): MarketSession?
+}
 
 interface MacroDailyRepository : JpaRepository<MacroDaily, Long> {
     @Query("select m.obsDate from MacroDaily m where m.series = :series")
