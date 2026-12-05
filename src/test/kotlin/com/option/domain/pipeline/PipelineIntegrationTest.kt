@@ -5,6 +5,11 @@ import com.option.domain.collection.service.JobRunner
 import com.option.domain.collection.service.RunContext
 import com.option.domain.collection.service.SnapshotCollector
 import com.option.domain.collection.vo.FailureCategory
+import com.option.domain.journal.dto.request.JournalRequest
+import com.option.domain.journal.entity.Journal
+import com.option.domain.journal.repository.JournalRepository
+import com.option.domain.journal.service.JournalService
+import com.option.domain.journal.vo.JournalDirection
 import com.option.domain.market.entity.Instrument
 import com.option.domain.market.entity.MarketSession
 import com.option.domain.market.entity.StockDaily
@@ -36,6 +41,7 @@ import com.option.domain.model.service.ScoringService
 import com.option.domain.model.vo.PublicationStatus
 import com.option.domain.model.vo.ScoreSubjects
 import com.option.domain.pipeline.service.PipelineService
+import com.option.global.apiPayLoad.error.JournalErrorCode
 import com.option.global.apiPayLoad.error.ModelErrorCode
 import com.option.global.apiPayLoad.exception.BusinessException
 import com.option.support.FakeHttpApi.Reply
@@ -63,7 +69,9 @@ class PipelineIntegrationTest : IntegrationTest() {
     @Autowired lateinit var snapshotCollector: SnapshotCollector
     @Autowired lateinit var publishService: PublishService
     @Autowired lateinit var scoringService: ScoringService
+    @Autowired lateinit var journalService: JournalService
 
+    @Autowired lateinit var journalRepository: JournalRepository
     @Autowired lateinit var meterRegistry: MeterRegistry
     @Autowired lateinit var rawFiles: RawFileRepository
     @Autowired lateinit var optionDaily: OptionDailyRepository
@@ -237,6 +245,11 @@ class PipelineIntegrationTest : IntegrationTest() {
         jdbc.update("UPDATE option_daily SET gamma = 999, implied_vol = 9")
         assertThat(metrics.findByPublicationIdAndSymbol(publication.publicationId!!, "AAA")!!.dayIv).isEqualTo(0.31)
 
+        // 저널: 정규장 시작 전에만 저장된다.
+        val past = LocalDate.of(2026, 10, 1)
+        assertThatThrownBy { journalService.save(1L, JournalRequest("AAA", past, JournalDirection.UP, JournalDirection.HOLD)) }
+            .isInstanceOfSatisfying(BusinessException::class.java) { assertThat(it.errorCode).isEqualTo(JournalErrorCode.JOURNAL_CLOSED) }
+
         // 분할로 원시 종가가 절반이 돼도 수익률은 수정 종가 기준 +1%로 잡힌다.
         jdbc.update("UPDATE stock_daily SET close_adj = 50 WHERE symbol = 'AAA'")
         seedStock("AAA", target, 50.5, 50.5)
@@ -271,6 +284,16 @@ class PipelineIntegrationTest : IntegrationTest() {
 
         assertThat(during).isEqualTo(1.0)
         assertThat(running()).isEqualTo(0.0)
+    }
+
+    @Test
+    fun `같은 종목 같은 날 저널도 사용자마다 따로 저장되고 본인 것만 보인다`() {
+        val session = LocalDate.of(2026, 11, 2)
+        journalRepository.save(Journal(userId = 1L, symbol = "AAA", targetSession = session, direction = JournalDirection.UP, direction5 = JournalDirection.HOLD, memo = null))
+        journalRepository.save(Journal(userId = 2L, symbol = "AAA", targetSession = session, direction = JournalDirection.DOWN, direction5 = JournalDirection.HOLD, memo = null))
+
+        assertThat(journalService.getRecent(1L, 50).entries.map { it.direction }).containsExactly(JournalDirection.UP)
+        assertThat(journalService.getRecent(2L, 50).entries.map { it.direction }).containsExactly(JournalDirection.DOWN)
     }
 
     @Test

@@ -11,6 +11,7 @@ data class JournalRequest(
     val symbol: String,
     val targetSession: LocalDate,
     val direction: JournalDirection,
+    val direction5: JournalDirection,
     @field:Size(max = 500)
     val memo: String? = null,
 )

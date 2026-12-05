@@ -5,37 +5,27 @@ import org.springframework.stereotype.Repository
 import java.sql.Date
 import java.time.LocalDate
 
-data class JournalResult(
-    val symbol: String,
-    val targetSession: LocalDate,
-    val hit: Boolean?,
-    val actualReturn: Double?,
+// 기준일 종가에서 1거래일, 5거래일 뒤까지의 수익률. 비율이다
+data class JournalReturns(
+    val r1: Double?,
+    val r5: Double?,
 )
 
 @Repository
 class JournalResultQueryRepository(
     private val jdbcTemplate: JdbcTemplate,
 ) {
-    // 채점은 model 패키지가 score 테이블에 남김. model 클래스를 쓰면 패키지 순환이 생겨서 테이블을 직접 읽음
-    // 'journal'은 ScoreSubjects.JOURNAL과 같은 값
-    fun find(userId: Long, sessions: Collection<LocalDate>): List<JournalResult> {
-        if (sessions.isEmpty()) return emptyList()
-        return jdbcTemplate.query(
-            """
-            SELECT symbol, target_session, hit, actual_return
-            FROM score
-            WHERE user_id = ? AND subject = 'journal' AND target_session IN (${sessions.joinToString { "?" }})
-            """,
+    // 종목과 기준일 쌍마다 수익률 표에서 읽는다. 맞음 여부는 저장하지 않고 조회할 때 계산한다
+    fun find(keys: Collection<Pair<String, LocalDate>>): Map<Pair<String, LocalDate>, JournalReturns> {
+        if (keys.isEmpty()) return emptyMap()
+        val rows = jdbcTemplate.query(
+            "SELECT symbol, base_session, r1, r5 FROM forward_return WHERE (symbol, base_session) IN (${keys.joinToString { "(?, ?)" }})",
             { rs, _ ->
-                JournalResult(
-                    rs.getString("symbol"),
-                    rs.getDate("target_session").toLocalDate(),
-                    rs.getObject("hit") as Boolean?,
-                    rs.getObject("actual_return") as Double?,
-                )
+                (rs.getString("symbol") to rs.getDate("base_session").toLocalDate()) to
+                    JournalReturns(rs.getObject("r1") as Double?, rs.getObject("r5") as Double?)
             },
-            userId,
-            *sessions.map(Date::valueOf).toTypedArray(),
+            *keys.flatMap { listOf(it.first, Date.valueOf(it.second)) }.toTypedArray(),
         )
+        return rows.toMap()
     }
 }
