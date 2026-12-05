@@ -9,6 +9,7 @@ data class OptionRow(
     val strike: Double,
     val type: OptionType,
     val iv: Double? = null,
+    val delta: Double? = null,
     val gamma: Double? = null,
     val oi: Long? = null,
     val volume: Long? = null,
