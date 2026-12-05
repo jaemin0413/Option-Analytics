@@ -4,6 +4,7 @@ import com.option.domain.market.entity.MarketSession
 import com.option.domain.market.entity.StockDaily
 import com.option.domain.market.repository.MarketSessionRepository
 import com.option.domain.market.repository.StockDailyRepository
+import com.option.domain.market.service.TradingCalendarService
 import com.option.domain.market.util.MarketTime
 import com.option.domain.market.vo.Feeds
 import com.option.domain.model.service.ForwardReturnService
@@ -27,6 +28,7 @@ class StockBarCollectorTest : IntegrationTest() {
     @Autowired lateinit var forwardReturnService: ForwardReturnService
     @Autowired lateinit var stockDaily: StockDailyRepository
     @Autowired lateinit var sessions: MarketSessionRepository
+    @Autowired lateinit var tradingCalendarService: TradingCalendarService
 
     private val bars = "/v2/stocks/bars"
     private val last = LocalDate.of(2026, 10, 30)
@@ -61,7 +63,7 @@ class StockBarCollectorTest : IntegrationTest() {
     fun `수정 종가가 바뀐 종목은 수익률을 전 기간 다시 쌓는다`() {
         val dates = generateSequence(last) { it.minusDays(1) }.filter { it.dayOfWeek.value <= 5 }.take(30).toList().reversed()
         dates.forEach { seed(it, 100.0) }
-        forwardReturnService.rebuild("AAA")
+        forwardReturnService.rebuild("AAA", tradingCalendarService.calendar())
         fun r1(index: Int) = jdbc.queryForObject("select r1 from forward_return where symbol = 'AAA' and base_session = ?", Double::class.java, dates[index])
         assertThat(r1(9)).isEqualTo(0.0)
 
