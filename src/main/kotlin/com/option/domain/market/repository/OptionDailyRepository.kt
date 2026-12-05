@@ -8,6 +8,16 @@ import java.time.LocalDate
 interface OptionDailyRepository : JpaRepository<OptionDaily, Long> {
     fun findByUnderlyingAndSessionDateAndFeed(underlying: String, sessionDate: LocalDate, feed: String): List<OptionDaily>
 
+    fun existsByUnderlyingAndSessionDateAndFeed(underlying: String, sessionDate: LocalDate, feed: String): Boolean
+
+    // 종목 상세의 행사가별 미결제약정은 주간 만기 하나만 읽는다
+    fun findByUnderlyingAndSessionDateAndFeedAndExpirationDate(
+        underlying: String,
+        sessionDate: LocalDate,
+        feed: String,
+        expirationDate: LocalDate,
+    ): List<OptionDaily>
+
     @Query(
         """
         select max(d.sessionDate) from OptionDaily d

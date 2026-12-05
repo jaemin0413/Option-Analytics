@@ -20,6 +20,9 @@ enum class HitRateState { SPLIT, ALIGNED }
 // 결론 문장. PENDING은 채점 0건, EARLY는 비교할 날이 20일 미만, EMPTY는 등급 비교에서 한쪽이 0건
 enum class HitRateVerdict { PENDING, EARLY, EMPTY, SIMILAR, HIGHER, LOWER }
 
+// 결과 카드 판정. NEUTRAL과 REFERENCE는 채점하지 않은 판단이다
+enum class ResultOutcome { HIT, MISS, NEUTRAL, REFERENCE }
+
 // CNN 공포 탐욕 구간. 수집한 날은 CNN이 준 글자를 쓰고, 글자가 없는 과거 행은 값에서 구간을 낸다
 enum class FearGreedRating {
     EXTREME_FEAR, FEAR, NEUTRAL, GREED, EXTREME_GREED;
