@@ -8,6 +8,18 @@ enum class Signal { UP, DOWN, FLAT, ABSTAIN, NO_DATA, POSITIVE, NEGATIVE, IN_RAN
 
 enum class IvSource { PROVIDER, BACKFILL }
 
+// 과거 성적 조건. 실채점은 PUBLISHED 발표, 백테스트는 BACKFILL 발표만 본다
+enum class HitRateMode { LIVE, BACKTEST }
+
+// 점수 계수가 걸린 날을 뺄지, 그날만 볼지
+enum class HitRateEvent { EXCLUDED, ONLY }
+
+// 의견 엇갈림 행만 볼지, 엇갈리지 않은 행만 볼지
+enum class HitRateState { SPLIT, ALIGNED }
+
+// 결론 문장. PENDING은 채점 0건, EARLY는 비교할 날이 20일 미만, EMPTY는 등급 비교에서 한쪽이 0건
+enum class HitRateVerdict { PENDING, EARLY, EMPTY, SIMILAR, HIGHER, LOWER }
+
 // CNN 공포 탐욕 구간. 수집한 날은 CNN이 준 글자를 쓰고, 글자가 없는 과거 행은 값에서 구간을 낸다
 enum class FearGreedRating {
     EXTREME_FEAR, FEAR, NEUTRAL, GREED, EXTREME_GREED;
