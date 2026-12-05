@@ -66,6 +66,10 @@ class TickerDailyMetricBatchRepository(
             ps.setDoubleOrNull(++i, r.pcrVolumeWeek)
             ps.setDoubleOrNull(++i, r.pcrOiWeek)
             ps.setDoubleOrNull(++i, r.pcrPercentile)
+            ps.setDoubleOrNull(++i, r.iv30)
+            ps.setDoubleOrNull(++i, r.iv60)
+            ps.setDoubleOrNull(++i, r.skew30)
+            ps.setDoubleOrNull(++i, r.skewPercentile)
             ps.setBoolean(++i, r.dayEvent)
             ps.setBoolean(++i, r.weekEvent)
             ps.setInstant(++i, now)
@@ -81,11 +85,11 @@ class TickerDailyMetricBatchRepository(
                 day_rv_width, week_rv_width, maxpain_expiry, maxpain_strike, maxpain_nearest_strike, call_wall_strike, put_wall_strike,
                 monthly_expiry, monthly_maxpain_strike, monthly_call_wall_strike, monthly_put_wall_strike,
                 gex_weekly, gex_monthly, gex_all, gex_contracts, gex_contract_missing_rate, gex_oi_missing_rate, gex_atm_missing,
-                gex_official, gex_detail, pcr_volume, pcr_oi, pcr_volume_week, pcr_oi_week, pcr_percentile, day_event, week_event,
-                created_at, updated_at
+                gex_official, gex_detail, pcr_volume, pcr_oi, pcr_volume_week, pcr_oi_week, pcr_percentile, iv30, iv60, skew30,
+                skew_percentile, day_event, week_event, created_at, updated_at
             ) values (
                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
         """
     }
