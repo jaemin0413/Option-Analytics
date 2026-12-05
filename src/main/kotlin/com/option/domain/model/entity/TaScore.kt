@@ -87,7 +87,7 @@ class TaScore(
     @Column(columnDefinition = "jsonb", nullable = false)
     val events: List<EventType>,
 
-    // 벽 투표에 쓴 직전 발표와 그 발표의 벽 값
+    // 벽 투표에 쓴 직전 발표. 아래 벽 값은 투표에 넣은 값이고 기준일 수정 단위다
     @Column(name = "wall_publication_id")
     val wallPublicationId: Long?,
 

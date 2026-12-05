@@ -12,7 +12,7 @@ import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.stereotype.Repository
 import java.time.Clock
 
-// 백필 지표(거래일 x 종목, 약 25만 행)를 jpa의 save 대신 한 번에 모아서 보내는 용도
+// 백필 지표 거래일 x 종목 약 25만 행을 jpa의 save 대신 한 번에 모아서 보내는 용도
 // 컬럼 추가 시 TickerDailyMetric과 이 SQL을 같이 수정
 @Repository
 class TickerDailyMetricBatchRepository(
@@ -60,7 +60,7 @@ class TickerDailyMetricBatchRepository(
             ps.setDoubleOrNull(++i, r.gexOiMissingRate)
             ps.setBooleanOrNull(++i, r.gexAtmMissing)
             ps.setBoolean(++i, r.gexOfficial)
-            ps.setStringOrNull(++i, r.gexDetail?.let { objectMapper.writeValueAsString(it) })
+            ps.setStringOrNull(++i, if (r.gexDetail == null) null else objectMapper.writeValueAsString(r.gexDetail))
             ps.setDoubleOrNull(++i, r.pcrVolume)
             ps.setDoubleOrNull(++i, r.pcrOi)
             ps.setDoubleOrNull(++i, r.pcrVolumeWeek)

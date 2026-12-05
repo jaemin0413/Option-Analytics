@@ -56,7 +56,8 @@ class PipelineService(
     private fun defaultSession(job: Job): LocalDate {
         val today = clock.instant().atZone(MarketTime.ET).toLocalDate()
         if (job.background) return today
-        val closed = tradingCalendarService.closeAt(today)?.let { clock.instant().isAfter(it) } == true
+        val closeAt = tradingCalendarService.closeAt(today)
+        val closed = if (closeAt == null) false else clock.instant().isAfter(closeAt)
         if (closed && (job is StockJob || job is SnapshotJob)) return today
         return tradingCalendarService.calendar().prev(today) ?: today
     }
