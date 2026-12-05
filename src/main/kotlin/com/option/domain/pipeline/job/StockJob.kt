@@ -5,6 +5,7 @@ import com.option.domain.collection.service.RunContext
 import com.option.domain.collection.service.StockBarCollector
 import com.option.domain.collection.vo.DiskRule
 import com.option.domain.market.service.TradingCalendarService
+import com.option.domain.model.service.ForwardReturnService
 import com.option.domain.model.service.ScoringService
 import com.option.domain.collection.job.Job
 import org.springframework.stereotype.Component
@@ -14,6 +15,7 @@ import org.springframework.stereotype.Component
 class StockJob(
     private val stockBarCollector: StockBarCollector,
     private val scoringService: ScoringService,
+    private val forwardReturnService: ForwardReturnService,
     private val tradingCalendarService: TradingCalendarService,
     private val jobRunner: JobRunner,
 ) : Job {
@@ -23,7 +25,10 @@ class StockJob(
     override fun run(context: RunContext) {
         val calendar = tradingCalendarService.calendar()
         val previous = calendar.prev(context.session) ?: context.session.minusDays(1)
-        stockBarCollector.collectSession(context, previous, tradingCalendarService.closeAt(context.session))
+        val changed = stockBarCollector.collectSession(context, previous, tradingCalendarService.closeAt(context.session))
+        // 수정 종가가 바뀌었거나 과거 봉이 새로 들어온 종목은 수익률을 전 기간 다시 쌓는다
+        changed.forEach { symbol -> jobRunner.isolated(context, "FORWARD:$symbol") { forwardReturnService.rebuild(symbol) } }
+        forwardReturnService.refreshAll(context)
         jobRunner.isolated(context, "SCORING") { scoringService.scoreSession(context.session) }
     }
 }
