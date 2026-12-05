@@ -2,14 +2,15 @@ package com.option.domain.model.controller
 
 import com.option.domain.market.vo.SymbolGroup
 import com.option.domain.model.dto.response.DashboardResponse
-import com.option.domain.model.dto.response.HitRateDailyRow
 import com.option.domain.model.dto.response.HitRateResponse
 import com.option.domain.model.dto.response.TickerDetailResponse
 import com.option.domain.model.dto.response.TickerSearchResponse
 import com.option.domain.model.service.DashboardService
 import com.option.domain.model.service.HitRateService
+import com.option.domain.model.vo.HitRateEvent
+import com.option.domain.model.vo.HitRateMode
+import com.option.domain.model.vo.HitRateState
 import com.option.global.apiPayLoad.response.ApiResponse
-import com.option.global.security.annotation.UserId
 import io.swagger.v3.oas.annotations.Operation
 import io.swagger.v3.oas.annotations.tags.Tag
 import org.springframework.web.bind.annotation.GetMapping
@@ -39,16 +40,18 @@ class ModelController(
     fun getTicker(@PathVariable symbol: String): ApiResponse<TickerDetailResponse> =
         ApiResponse.ok(dashboardService.getTicker(symbol.uppercase()))
 
-    @Operation(summary = "적중률", description = "가설·범위·거리 지표별 성적. 이벤트일 포함·제외를 함께 반환합니다.")
+    @Operation(
+        summary = "과거 성적",
+        description = "조건 하나의 과거 성적 화면 전체. 조건을 빼면 전체이고, 표에 없는 값은 400 C001입니다.",
+    )
     @GetMapping("/hit-rates")
     fun getHitRates(
-        @UserId userId: Long,
+        @RequestParam(defaultValue = "5") horizon: Int,
+        @RequestParam(defaultValue = "LIVE") mode: HitRateMode,
         @RequestParam(required = false) group: SymbolGroup?,
-        @RequestParam(required = false) issuedWeekday: Int?,
-    ): ApiResponse<HitRateResponse> = ApiResponse.ok(hitRateService.getHitRates(userId, group, issuedWeekday))
-
-    @Operation(summary = "날짜별 적중률", description = "같은 날 여러 종목을 독립 표본으로 보지 않기 위한 날짜별 집계입니다.")
-    @GetMapping("/hit-rates/daily")
-    fun getDailyHitRates(@UserId userId: Long, @RequestParam subject: String): ApiResponse<List<HitRateDailyRow>> =
-        ApiResponse.ok(hitRateService.getDailyHitRates(userId, subject))
+        @RequestParam(required = false) event: HitRateEvent?,
+        @RequestParam(required = false) valid: Int?,
+        @RequestParam(required = false) state: HitRateState?,
+    ): ApiResponse<HitRateResponse> =
+        ApiResponse.ok(hitRateService.getHitRates(horizon, mode, group, event, valid, state))
 }
