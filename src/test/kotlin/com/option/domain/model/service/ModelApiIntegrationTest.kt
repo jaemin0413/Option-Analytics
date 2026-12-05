@@ -151,6 +151,38 @@ class ModelApiIntegrationTest : IntegrationTest() {
     }
 
     @Test
+    fun `오늘 미결제약정이 모두 비면 오늘 계약을 두고 직전 세션의 같은 계약 값을 채운다`() {
+        val id = publish(base)
+        taScores.insertAll(listOf(row(id, "AAA", Grade.UP, 7.0)))
+        val expiry = days[424]
+        metrics.save(
+            TickerDailyMetric(
+                publicationId = id, symbol = "AAA", baseSession = base, targetSession = days[421], weekTargetSession = days[424],
+                baseClose = 100.0, weekWidth = 2.0, maxpainExpiry = expiry, maxpainStrike = 100.0,
+            ),
+        )
+        options.insertAll(
+            listOf(
+                option(100.0, OptionType.PUT, expiry, null), option(100.0, OptionType.CALL, expiry, null), option(101.0, OptionType.PUT, expiry, null),
+                option(100.0, OptionType.PUT, expiry, 300, prior), option(100.0, OptionType.CALL, expiry, 200, prior), option(99.0, OptionType.PUT, expiry, 70, prior),
+            ),
+        )
+        val strikes = data("/api/tickers/AAA")["options"]["strikes"]
+        // 직전 세션에만 있던 99는 나오지 않고 직전에 없던 101은 0이다
+        assertThat(strikes.map { it["strike"].asDouble() }).containsExactly(101.0, 100.0)
+        assertThat(strikes.map { it["put"].asLong() }).containsExactly(0L, 300L)
+        assertThat(strikes[1]["call"].asLong()).isEqualTo(200)
+    }
+
+    @Test
+    fun `기준일 봉이 없는 종목은 차트가 404 M003이다`() {
+        // 기준일 전날까지만 봉이 있다
+        stockBars.insertAll(days.take(420).map { bar("AAA", it, 100.0, 1_000_000) })
+        taScores.insertAll(listOf(row(publish(base), "AAA", Grade.UP, 7.0)))
+        notFound("/api/tickers/AAA/chart", "M003")
+    }
+
+    @Test
     fun `오늘 시장 응답은 계약과 같은 키를 갖고 등급 변화는 바뀐 종목만 점수 변화가 큰 순이다`() {
         val five = publish(days[415])
         val before = publish(prior)
@@ -433,13 +465,13 @@ class ModelApiIntegrationTest : IntegrationTest() {
         assertThat(data("/api/tickers?q=c").map { it["symbol"].asText() }).containsExactly("CCC")
     }
 
-    private fun option(strike: Double, type: OptionType, expiry: LocalDate, oi: Long): OptionDaily {
+    private fun option(strike: Double, type: OptionType, expiry: LocalDate, oi: Long?, session: LocalDate = base): OptionDaily {
         val code = "AAA" + expiry.format(java.time.format.DateTimeFormatter.ofPattern("yyMMdd")) +
             (if (type == OptionType.CALL) "C" else "P") + "%08d".format((strike * 1000).toLong())
         return OptionDaily(
             contractSymbol = code, underlying = "AAA", expirationDate = expiry, strike = strike, optionType = type,
-            sessionDate = base, provider = Feeds.PROVIDER_ALPACA, feed = Feeds.INDICATIVE, receivedAt = Instant.EPOCH,
-            openInterest = oi, oiAsOfDate = base,
+            sessionDate = session, provider = Feeds.PROVIDER_ALPACA, feed = Feeds.INDICATIVE, receivedAt = Instant.EPOCH,
+            openInterest = oi, oiAsOfDate = if (oi == null) null else session,
         )
     }
 }

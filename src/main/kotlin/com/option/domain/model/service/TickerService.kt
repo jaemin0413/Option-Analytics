@@ -76,6 +76,8 @@ class TickerService(
         val size = series.bars.size
         val from = max(0, size - CHART_BARS)
         val bars = series.bars.subList(from, size)
+        // 마지막 봉이 발표 기준일이 아니면 차트가 발표와 어긋난다
+        if (bars.lastOrNull()?.date != publication.sessionDate) throw BusinessException(ModelErrorCode.TICKER_NOT_FOUND, mapOf("symbol" to symbol))
 
         val all = series.byName().mapValues { it.value.subList(from, size) }
         val macd = mapOf("line" to all["macdLine"], "signal" to all["macdSignal"], "histogram" to all["macdHistogram"])
@@ -157,11 +159,12 @@ class TickerService(
     // 벽과 맥스페인을 낸 이번 주 만기 하나만 센다
     private fun strikes(symbol: String, base: LocalDate, metric: TickerDailyMetric): List<StrikeResponse> {
         val expiry = metric.maxpainExpiry ?: return emptyList()
-        var rows = weeklyRows(symbol, base, expiry)
-        // 발표 계산처럼 오늘 미결제약정이 하나도 없으면 가장 최근 미결제약정 세션을 쓴다
+        val rows = weeklyRows(symbol, base, expiry)
+        // 발표 계산처럼 오늘 미결제약정이 하나도 없으면 오늘 계약을 두고 가장 최근 세션의 같은 계약 값을 채운다
+        var fallback = emptyMap<String, Long?>()
         if (rows.none { it.openInterest != null }) {
             val session = optionDailyRepository.findLatestOiSessionBefore(symbol, Feeds.INDICATIVE, base)
-            rows = if (session == null) emptyList() else weeklyRows(symbol, session, expiry)
+            if (session != null) fallback = weeklyRows(symbol, session, expiry).associate { it.contractSymbol to it.openInterest }
         }
         val close = metric.baseClose
         val sigma = metric.weekWidth
@@ -170,7 +173,7 @@ class TickerService(
         for ((strike, contracts) in rows.groupBy { it.strike }) {
             val near = close != null && sigma != null && abs(strike - close) <= 2 * sigma
             if (!near && strike !in pinned) continue
-            result += StrikeResponse(strike, openInterest(contracts, OptionType.PUT), openInterest(contracts, OptionType.CALL))
+            result += StrikeResponse(strike, openInterest(contracts, OptionType.PUT, fallback), openInterest(contracts, OptionType.CALL, fallback))
         }
         return result.sortedByDescending { it.strike }
     }
@@ -181,8 +184,8 @@ class TickerService(
             .filter { OccSymbol.parse(it.contractSymbol)?.isStandardFor(symbol) == true }
 
     // 같은 행사가의 풋이나 콜 미결제약정 합
-    private fun openInterest(contracts: List<OptionDaily>, type: OptionType): Long =
-        contracts.filter { it.optionType == type }.sumOf { it.openInterest ?: 0L }
+    private fun openInterest(contracts: List<OptionDaily>, type: OptionType, fallback: Map<String, Long?>): Long =
+        contracts.filter { it.optionType == type }.sumOf { it.openInterest ?: fallback[it.contractSymbol] ?: 0L }
 
     private companion object {
         // 1Y 버튼 분량
