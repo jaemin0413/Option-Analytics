@@ -141,9 +141,13 @@ class PublishService(
                 .findFirstBySessionDateAndStatusOrderByPublicationIdDesc(session, PublicationStatus.COMPUTED)
                 ?: throw BusinessException(ModelErrorCode.PUBLICATION_NOT_FOUND, mapOf("session" to session))
 
+            if (marketRiskRepository.findByPublicationId(publication.publicationId!!) == null) {
+                logger.warn("session={} 위험도 행 없이 공개", session)
+            }
+
             // TA 행 수가 대상 종목 수보다 적어도 지금처럼 공개하고 모자란 수만 남긴다
             val expected = universeService.symbols().size.toLong()
-            val written = taScoreRepository.countByPublicationId(publication.publicationId!!)
+            val written = taScoreRepository.countByPublicationId(publication.publicationId)
             if (written < expected) {
                 logger.warn("session={} TA 점수 {}개 모자람 written={} expected={}", session, expected - written, written, expected)
             }
@@ -369,11 +373,14 @@ class PublishService(
         val types = scoreEvents(input.symbol, events, window)
         val walls = wallsOf(metric, stock, prior)
         val gexWeekly = metric.gexWeekly
+        // 시리즈는 수정 종가라서 원시 종가에서 나온 가격 입력도 같은 비율로 맞춘다
+        val ratio = stock.closeAdj / stock.closeRaw
+        fun adj(price: Double?) = if (price == null) null else price * ratio
         val inputs = OutsideInputs(
-            maxPain = metric.maxpainStrike,
-            weeklySigma = metric.weekWidth,
-            putWall = walls?.put,
-            callWall = walls?.call,
+            maxPain = adj(metric.maxpainStrike),
+            weeklySigma = adj(metric.weekWidth),
+            putWall = adj(walls?.put),
+            callWall = adj(walls?.call),
             // 품질이 공식이 아닌 날은 양수가 아니라고 넘겨 받침과 천장 표만 끄고 돌파는 본다
             gexPositive = metric.gexOfficial && gexWeekly != null && gexWeekly > 0,
             pcrPercentile = metric.pcrPercentile,

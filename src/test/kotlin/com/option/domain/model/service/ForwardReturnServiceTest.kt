@@ -1,7 +1,10 @@
 package com.option.domain.model.service
 
+import com.option.domain.market.entity.MarketSession
 import com.option.domain.market.entity.StockDaily
+import com.option.domain.market.repository.MarketSessionRepository
 import com.option.domain.market.repository.StockDailyRepository
+import com.option.domain.market.service.TradingCalendarService
 import com.option.domain.market.vo.Feeds
 import com.option.support.IntegrationTest
 import org.assertj.core.api.Assertions.assertThat
@@ -16,12 +19,16 @@ class ForwardReturnServiceTest : IntegrationTest() {
     @Autowired lateinit var jdbc: JdbcTemplate
     @Autowired lateinit var service: ForwardReturnService
     @Autowired lateinit var stockDaily: StockDailyRepository
+    @Autowired lateinit var marketSessions: MarketSessionRepository
+    @Autowired lateinit var tradingCalendarService: TradingCalendarService
 
     private val start = LocalDate.of(2026, 1, 1)
 
     @BeforeEach
     fun clean() {
-        jdbc.execute("TRUNCATE forward_return, stock_daily RESTART IDENTITY CASCADE")
+        jdbc.execute("TRUNCATE forward_return, stock_daily, market_session RESTART IDENTITY CASCADE")
+        // 달력 날짜를 모두 거래일로 둔다
+        marketSessions.saveAll((0 until 30).map { start.plusDays(it.toLong()).let { d -> MarketSession(d, Instant.now(), Instant.now()) } })
     }
 
     private fun seed(index: Int, close: Double) {
@@ -38,21 +45,21 @@ class ForwardReturnServiceTest : IntegrationTest() {
     @Test
     fun `처음엔 전 기간을 넣고 다음 날은 빈 칸만 다시 쌓고 분할이면 전체를 다시 쌓는다`() {
         (0 until 22).forEach { seed(it, 100.0 + it) }
-        service.refresh("AAA")
+        service.refresh("AAA", tradingCalendarService.calendar())
         assertThat(count()).isEqualTo(22)
         assertThat(r(0, "r20")).isEqualTo(120.0 / 100 - 1)
         assertThat(r(2, "r20")).isNull()
 
         // 새 봉이 하나 들어오면 r20이 비어 있던 기준일이 채워지고 행이 하나 늘어난다
         seed(22, 122.0)
-        service.refresh("AAA")
+        service.refresh("AAA", tradingCalendarService.calendar())
         assertThat(count()).isEqualTo(23)
         assertThat(r(2, "r20")).isEqualTo(122.0 / 102 - 1)
         assertThat(r(22, "r1")).isNull()
 
         // 분할로 앞쪽 수정 종가가 절반이 되면 그 종목 전체가 다시 계산된다
         jdbc.update("update stock_daily set close_adj = close_adj / 2 where session_date < ?", start.plusDays(10))
-        service.rebuild("AAA")
+        service.rebuild("AAA", tradingCalendarService.calendar())
         assertThat(count()).isEqualTo(23)
         assertThat(r(0, "r20")).isEqualTo(120.0 / 50 - 1)
     }
