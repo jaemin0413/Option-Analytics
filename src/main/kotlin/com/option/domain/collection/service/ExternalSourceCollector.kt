@@ -21,6 +21,7 @@ import com.option.global.properties.FinnhubProperties
 import com.option.global.properties.FredProperties
 import com.option.global.properties.PublicSourceProperties
 import org.apache.poi.xssf.usermodel.XSSFWorkbook
+import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
 import java.io.ByteArrayInputStream
 import java.time.LocalDate
@@ -47,6 +48,8 @@ class ExternalSourceCollector(
     private val objectMapper: ObjectMapper,
     private val jobRunner: JobRunner,
 ) {
+    private val logger = LoggerFactory.getLogger(javaClass)
+
     // 외부 소스를 순서대로 받기
     fun collect(context: RunContext, today: LocalDate) {
         syncInstruments(context, today)
@@ -126,20 +129,59 @@ class ExternalSourceCollector(
     }
 
     // cnn 공포탐욕 최근 값, 아직 장이 안 끝난 오늘 값은 넣지 않는다
+    // 1차로 CNN 직접 엔드포인트를 브라우저 풀헤더+HTTP/2로 호출하고, 실패하면 GitHub 정적 미러로 폴백한다
     fun collectCnn(context: RunContext, today: LocalDate) {
         if (cnnProperties.userAgent.isBlank()) {
             context.addNote("CNN User-Agent 없음: 공포탐욕 건너뜀")
             return
         }
-        val response = publicDataClient.get(
+        val from = today.minusDays(CNN_LOOKBACK_DAYS)
+        val primaryError = try {
+            val response = publicDataClient.get(
+                context,
+                "cnn_fear_greed",
+                "${publicSourceProperties.cnnFearGreedUrl}/$from",
+                headers = cnnHeaders(cnnProperties.userAgent),
+                http2 = true,
+            )
+            val parsed = parseCnnFearGreed(objectMapper.readTree(response.body)).filter { it.first.isBefore(today) }
+            if (parsed.isNotEmpty()) {
+                val ratings = parsed.mapNotNull { row -> row.third?.let { row.first to it } }.toMap()
+                saveMacro(context, MacroSeries.CNN_FEAR_GREED, "cnn", parsed.map { it.first to it.second }, response, ratings = ratings)
+                return
+            }
+            logger.warn("CNN 직접 수집 응답에 유효한 날짜 행이 없어 미러로 폴백한다")
+            null
+        } catch (e: Exception) {
+            logger.warn("CNN 직접 수집 실패, 미러로 폴백 시도: {}", e.message)
+            e
+        }
+
+        if (publicSourceProperties.cnnFearGreedFallbackUrl.isBlank()) {
+            if (primaryError != null) throw primaryError
+            return
+        }
+
+        val fallback = try {
+            publicDataClient.get(context, "cnn_fear_greed_mirror", publicSourceProperties.cnnFearGreedFallbackUrl)
+        } catch (e: Exception) {
+            if (primaryError != null) e.addSuppressed(primaryError)
+            throw e
+        }
+        val parsed = parseCnnFallbackCsv(String(fallback.body, Charsets.UTF_8))
+            .filter { !it.first.isBefore(from) && it.first.isBefore(today) }
+        if (parsed.isEmpty() && primaryError != null) throw primaryError
+        val ratings = parsed.mapNotNull { row -> row.third?.let { row.first to it } }.toMap()
+        saveMacro(
             context,
-            "cnn_fear_greed",
-            "${publicSourceProperties.cnnFearGreedUrl}/${today.minusDays(CNN_LOOKBACK_DAYS)}",
-            headers = mapOf("User-Agent" to cnnProperties.userAgent),
+            MacroSeries.CNN_FEAR_GREED,
+            "cnn_mirror",
+            parsed.map { it.first to it.second },
+            fallback,
+            fileKey = "${MacroSeries.CNN_FEAR_GREED}_mirror",
+            ratings = ratings,
         )
-        val parsed = parseCnnFearGreed(objectMapper.readTree(response.body)).filter { it.first.isBefore(today) }
-        val ratings = parsed.mapNotNull { row -> if (row.third == null) null else row.first to row.third!! }.toMap()
-        saveMacro(context, MacroSeries.CNN_FEAR_GREED, "cnn", parsed.map { it.first to it.second }, response, ratings = ratings)
+        context.addNote("CNN 직접 수집 실패로 미러(${parsed.size}건)에서 보완")
     }
 
     // fomc 일정 저장
@@ -239,7 +281,7 @@ class ExternalSourceCollector(
         jobRunner.inTransaction(context) {
             rawFileRepository.save(rawFileStore.save(context, response, fileKey, 0))
             val known = macroDailyRepository.findDates(series).toSet()
-            val added = rows.filter { it.first !in known }
+            val added = rows.associateBy { it.first }.values.filter { it.first !in known }
                 .map { MacroDaily(series = series, obsDate = it.first, value = it.second, provider = provider, receivedAt = response.receivedAt, rating = ratings[it.first]) }
             macroDailyRepository.saveAll(added)
             context.rowsWritten += added.size
@@ -268,7 +310,7 @@ class ExternalSourceCollector(
         private const val MIN_HOLDINGS = 400
         // 주간 시리즈인 NFCI와 STLFSI4도 30일이면 최소 네 번은 잡힌다
         private const val FRED_DAILY_LOOKBACK_DAYS = 30L
-        private const val CNN_LOOKBACK_DAYS = 7L
+        private const val CNN_LOOKBACK_DAYS = 14L
         private val CBOE_DATE = DateTimeFormatter.ofPattern("MM/dd/yyyy")
         private const val EARNINGS_LOOKAHEAD_DAYS = 30L
         private const val FINNHUB_MAX_ROWS = 1500
@@ -329,15 +371,52 @@ class ExternalSourceCollector(
             if (date == null || value == null) null else date to value
         }
 
-        // x는 밀리초 시각이고 y가 점수, rating이 CNN 구간 글자다
-        // shortcut: x를 UTC 날짜로 읽는다, 실호출로 시각 기준을 확인하면 고친다
-        fun parseCnnFearGreed(json: JsonNode): List<Triple<LocalDate, Double, String?>> =
-            json.path("fear_and_greed_historical").path("data").mapNotNull { node ->
+        // CNN Fastly/Varnish 봇 차단을 피하기 위해 실제 브라우저 CORS 요청과 같은 헤더를 보낸다
+        fun cnnHeaders(userAgent: String): Map<String, String> = mapOf(
+            "User-Agent" to userAgent,
+            "Accept" to "application/json, text/plain, */*",
+            "Accept-Language" to "en-US,en;q=0.9",
+            "Referer" to "https://edition.cnn.com/markets/fear-and-greed",
+            "Origin" to "https://edition.cnn.com",
+            "Sec-Fetch-Dest" to "empty",
+            "Sec-Fetch-Mode" to "cors",
+            "Sec-Fetch-Site" to "cross-site",
+        )
+
+        // x는 UTC 밀리초 시각이고 y가 점수, rating이 CNN 구간 글자다
+        // 마지막 거래일은 00:00:00Z와 장 마감 시각이 같은 날짜로 두 번 내려와 날짜별 최신 시각 값만 남긴다
+        fun parseCnnFearGreed(json: JsonNode): List<Triple<LocalDate, Double, String?>> {
+            val byDate = linkedMapOf<LocalDate, Pair<Long, Triple<LocalDate, Double, String?>>>()
+            for (node in json.path("fear_and_greed_historical").path("data")) {
                 val x = node.path("x").asLong(0)
                 val y = node.path("y")
-                val rating = node.path("rating").asText("").trim().lowercase()
-                if (x == 0L || !y.isNumber) null else Triple(Instant.ofEpochMilli(x).atZone(ZoneOffset.UTC).toLocalDate(), y.asDouble(), rating.ifEmpty { null })
+                if (x == 0L || !y.isNumber) continue
+                val date = Instant.ofEpochMilli(x).atZone(ZoneOffset.UTC).toLocalDate()
+                val rating = node.path("rating").asText("").trim().lowercase().ifEmpty { null }
+                val prev = byDate[date]
+                if (prev == null || x >= prev.first) {
+                    byDate[date] = x to Triple(date, y.asDouble(), rating)
+                }
             }
+            return byDate.values.map { it.second }
+        }
+
+        // GitHub 미러 CSV(Date,Fear Greed,Rating)를 읽는다. 같은 날짜가 중복되면 마지막 줄을 쓴다
+        fun parseCnnFallbackCsv(csv: String): List<Triple<LocalDate, Double, String?>> {
+            val byDate = linkedMapOf<LocalDate, Triple<LocalDate, Double, String?>>()
+            for (line in csv.lines().drop(1)) {
+                val cells = line.trim().split(",")
+                val value = cells.getOrNull(1)?.trim()?.toDoubleOrNull() ?: continue
+                val date = try {
+                    LocalDate.parse(cells[0].trim())
+                } catch (e: DateTimeParseException) {
+                    continue
+                }
+                val rating = cells.getOrNull(2)?.trim()?.lowercase()?.ifEmpty { null }
+                byDate[date] = Triple(date, value, rating)
+            }
+            return byDate.values.toList()
+        }
 
         fun parseFomc(json: JsonNode): List<LocalDate> {
             val dates = mutableListOf<LocalDate>()

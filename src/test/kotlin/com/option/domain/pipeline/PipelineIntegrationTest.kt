@@ -322,6 +322,64 @@ class PipelineIntegrationTest : IntegrationTest() {
     }
 
     @Test
+    fun `CNN 직접 수집은 브라우저 헤더를 보내고 같은 날짜 중복 행을 한 건으로 저장한다`() {
+        val today = LocalDate.of(2026, 12, 6)
+        val path = "/cnn/graphdata/${today.minusDays(14)}"
+        fakeAlpaca.on(
+            path,
+            Reply(
+                body = """{"fear_and_greed_historical":{"data":[
+                  {"x":1796256000000.0,"y":42.0,"rating":"fear"},
+                  {"x":1796342400000.0,"y":39.5,"rating":"fear"},
+                  {"x":1796428794000.0,"y":39.86,"rating":"fear"}
+                ]}}""",
+            ),
+        )
+
+        val context = jobRunner.start(contractJob, LocalDate.of(2026, 12, 4))
+        jobRunner.execute(context) { externalSources.collectCnn(it, today) }
+
+        val headers = fakeAlpaca.requestHeaders[path]
+        assertThat(headers).isNotNull()
+        assertThat(headers!!["referer"]).containsExactly("https://edition.cnn.com/markets/fear-and-greed")
+        assertThat(headers["accept-language"]).containsExactly("en-US,en;q=0.9")
+        assertThat(headers["origin"]).containsExactly("https://edition.cnn.com")
+
+        val rows = macroDaily.findAll().filter { it.series == MacroSeries.CNN_FEAR_GREED }.sortedBy { it.obsDate }
+        assertThat(rows.map { Triple(it.obsDate, it.value, it.provider) }).containsExactly(
+            Triple(LocalDate.of(2026, 12, 3), 42.0, "cnn"),
+            Triple(LocalDate.of(2026, 12, 4), 39.86, "cnn"),
+        )
+    }
+
+    @Test
+    fun `CNN 직접 수집이 418로 막히면 GitHub 미러 CSV로 폴백해 저장한다`() {
+        val today = LocalDate.of(2026, 12, 6)
+        fakeAlpaca.on("/cnn/graphdata/${today.minusDays(14)}", Reply(418, "I'm a teapot. You're a bot."))
+        fakeAlpaca.on(
+            "/cnn/mirror.csv",
+            Reply(
+                body = """
+                    Date,Fear Greed,Rating
+                    2026-11-01,55.0,neutral
+                    2026-12-03,41.94,fear
+                    2026-12-04,39.80,fear
+                    2026-12-04,39.83,fear
+                """.trimIndent(),
+            ),
+        )
+
+        val context = jobRunner.start(contractJob, LocalDate.of(2026, 12, 4))
+        jobRunner.execute(context) { externalSources.collectCnn(it, today) }
+
+        val rows = macroDaily.findAll().filter { it.series == MacroSeries.CNN_FEAR_GREED }.sortedBy { it.obsDate }
+        assertThat(rows.map { Triple(it.obsDate, it.value, it.provider) }).containsExactly(
+            Triple(LocalDate.of(2026, 12, 3), 41.94, "cnn_mirror"),
+            Triple(LocalDate.of(2026, 12, 4), 39.83, "cnn_mirror"),
+        )
+    }
+
+    @Test
     fun `전체 시간이 read-timeout보다 길어도 데이터가 오는 동안은 끊지 않는다`() {
         // read-timeout 1초, 본문을 0.5초 간격으로 다섯 번 넘게 나눠 보내 전체 2.5초 이상 걸린다.
         fakeAlpaca.on("/v1beta1/options/snapshots/AAA", Reply(body = snapshotBody("AAA"), dripMillis = 500))
