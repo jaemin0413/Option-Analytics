@@ -139,13 +139,48 @@ class SourceParsingTest {
     }
 
     @Test
-    fun `CNN 응답에서 날짜와 점수를 읽는다`() {
+    fun `CNN 응답에서 날짜와 점수를 읽고 같은 날짜 중복은 최신 시각 값만 남긴다`() {
         val json = mapper.readTree(
-            """{"fear_and_greed_historical":{"data":[{"x":1764806400000,"y":23.5,"rating":"fear"},{"x":0,"y":1},{"x":1764892800000,"y":null}]}}""",
+            """{"fear_and_greed_historical":{"data":[
+              {"x":1764806400000.0,"y":23.5,"rating":"fear"},
+              {"x":1764892794000.0,"y":24.1,"rating":"Extreme Fear"},
+              {"x":0,"y":1},
+              {"x":1764892800000,"y":null}
+            ]}}""",
         )
 
-        assertThat(ExternalSourceCollector.parseCnnFearGreed(json)).containsExactly(Triple(LocalDate.of(2025, 12, 4), 23.5, "fear"))
+        assertThat(ExternalSourceCollector.parseCnnFearGreed(json))
+            .containsExactly(Triple(LocalDate.of(2025, 12, 4), 24.1, "extreme fear"))
         assertThat(ExternalSourceCollector.parseCnnFearGreed(mapper.readTree("{}"))).isEmpty()
+    }
+
+    @Test
+    fun `CNN 미러 CSV를 읽고 같은 날짜 중복은 마지막 줄을 남긴다`() {
+        val csv = """
+            Date,Fear Greed,Rating
+            2026-12-03,41.94,fear
+            2026-12-04,39.80,fear
+            2026-12-04,39.83,Fear
+            bad-date,50.0,neutral
+            2026-12-05,not-a-number,greed
+        """.trimIndent()
+
+        assertThat(ExternalSourceCollector.parseCnnFallbackCsv(csv)).containsExactly(
+            Triple(LocalDate.of(2026, 12, 3), 41.94, "fear"),
+            Triple(LocalDate.of(2026, 12, 4), 39.83, "fear"),
+        )
+    }
+
+    @Test
+    fun `CNN 요청 헤더에 브라우저 필수 헤더가 포함된다`() {
+        val headers = ExternalSourceCollector.cnnHeaders("Mozilla/5.0 Test")
+
+        assertThat(headers)
+            .containsEntry("User-Agent", "Mozilla/5.0 Test")
+            .containsEntry("Referer", "https://edition.cnn.com/markets/fear-and-greed")
+            .containsEntry("Origin", "https://edition.cnn.com")
+            .containsKey("Accept")
+            .containsKey("Accept-Language")
     }
 
     @Test
