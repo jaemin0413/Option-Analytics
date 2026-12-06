@@ -37,6 +37,9 @@ abstract class IntegrationTest {
             registry.add("finnhub.base-url") { fakeAlpaca.url }
             registry.add("finnhub.api-key") { "test-finnhub" }
             registry.add("public-source.cboe-daily-url") { fakeAlpaca.url + "/cboe" }
+            registry.add("public-source.cnn-fear-greed-url") { fakeAlpaca.url + "/cnn/graphdata" }
+            registry.add("public-source.cnn-fear-greed-fallback-url") { fakeAlpaca.url + "/cnn/mirror.csv" }
+            registry.add("cnn.user-agent") { "Mozilla/5.0 (Test) Chrome/131.0.0.0" }
             registry.add("storage.min-free-bytes") { "0" }
             registry.add("storage.stop-background-free-ratio") { "0" }
             registry.add("storage.stop-collection-free-ratio") { "0" }
@@ -55,11 +58,13 @@ class FakeHttpApi {
     private val routes = java.util.concurrent.ConcurrentHashMap<String, Reply>()
     private val onceRoutes = java.util.concurrent.ConcurrentHashMap<String, java.util.Queue<Reply>>()
     val queries = java.util.concurrent.CopyOnWriteArrayList<String>()
+    val requestHeaders = java.util.concurrent.ConcurrentHashMap<String, Map<String, List<String>>>()
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
         executor = java.util.concurrent.Executors.newCachedThreadPool()
         createContext("/") { exchange ->
             queries += exchange.requestURI.query.orEmpty()
             val path = exchange.requestURI.path
+            requestHeaders[path] = exchange.requestHeaders.entries.associate { (k, v) -> k.lowercase() to v.toList() }
             val reply = onceRoutes[path]?.poll() ?: routes[path] ?: Reply(404, "{}")
             if (reply.delayMillis > 0) Thread.sleep(reply.delayMillis)
             val bytes = reply.body.toByteArray()
@@ -94,5 +99,6 @@ class FakeHttpApi {
         routes.clear()
         onceRoutes.clear()
         queries.clear()
+        requestHeaders.clear()
     }
 }
