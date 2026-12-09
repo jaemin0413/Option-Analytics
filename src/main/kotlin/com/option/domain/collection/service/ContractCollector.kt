@@ -2,9 +2,9 @@ package com.option.domain.collection.service
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.option.domain.collection.client.AlpacaClient
+import com.option.domain.collection.client.RawResponse
 import com.option.domain.collection.client.longOrNull
 import com.option.domain.collection.client.textOrNull
-import com.option.domain.collection.entity.RawFile
 import com.option.domain.collection.repository.RawFileBatchRepository
 import com.option.domain.market.entity.OptionDaily
 import com.option.domain.market.repository.OptionDailyBatchRepository
@@ -41,8 +41,30 @@ class ContractCollector(
 
     // 한 종목씩 끊어서 트랜잭션으로 ㅂ다음
     private fun collectSymbol(context: RunContext, symbol: String, calendar: SessionCalendar) {
+        val (contracts, pages, receivedAt) = jobRunner.retryIfEmpty(
+            context, symbol, alpacaProperties.rateLimitWait, { it.contracts.isEmpty() },
+        ) {
+            fetchContracts(context, symbol)
+        }
+        if (contracts.isEmpty()) return
+
+        val files = pages.map { (page, response) -> rawFileStore.save(context, response, symbol, page) }
+        val written = jobRunner.inTransaction(context) {
+            rawFileBatchRepository.insertAll(files)
+            applyOi(symbol, contracts, context, calendar, receivedAt)
+        }
+        synchronized(context) { context.rowsWritten += written }
+    }
+
+    private data class ContractResponse(
+        val contracts: List<JsonNode>,
+        val pages: List<Pair<Int, RawResponse>>,
+        val receivedAt: Instant,
+    )
+
+    private fun fetchContracts(context: RunContext, symbol: String): ContractResponse {
         val contracts = mutableListOf<JsonNode>()
-        val files = mutableListOf<RawFile>()
+        val pages = mutableListOf<Pair<Int, RawResponse>>()
         var receivedAt = Instant.EPOCH
         alpacaClient.forEachPage(
             context,
@@ -57,18 +79,15 @@ class ContractCollector(
             ),
             trading = true,
         ) { response, page, json ->
-            files += rawFileStore.save(context, response, symbol, page)
+            pages.add(page to response)
             json.path("option_contracts").forEach(contracts::add)
             receivedAt = response.receivedAt
         }
 
-        val written = jobRunner.inTransaction(context) {
-            rawFileBatchRepository.insertAll(files)
-            applyOi(symbol, contracts, context, calendar, receivedAt)
-        }
-        synchronized(context) { context.rowsWritten += written }
+        return ContractResponse(contracts, pages, receivedAt)
     }
 
+    // 계약별 미결제약정을 채운다
     private fun applyOi(
         underlying: String,
         contracts: List<JsonNode>,

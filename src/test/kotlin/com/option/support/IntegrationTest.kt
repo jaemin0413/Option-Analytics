@@ -67,6 +67,7 @@ class FakeHttpApi {
 
     private val routes = java.util.concurrent.ConcurrentHashMap<String, (String) -> Reply>()
     private val onceRoutes = java.util.concurrent.ConcurrentHashMap<String, java.util.Queue<Reply>>()
+    private val callsByPath = java.util.concurrent.ConcurrentHashMap<String, Int>()
     val queries = java.util.concurrent.CopyOnWriteArrayList<String>()
     val requestHeaders = java.util.concurrent.ConcurrentHashMap<String, Map<String, List<String>>>()
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
@@ -75,6 +76,7 @@ class FakeHttpApi {
             val query = exchange.requestURI.query.orEmpty()
             queries += query
             val path = exchange.requestURI.path
+            callsByPath.merge(path, 1, Int::plus)
             requestHeaders[path] = exchange.requestHeaders.entries.associate { (k, v) -> k.lowercase() to v.toList() }
             val reply = onceRoutes[path]?.poll() ?: routes[path]?.invoke(query) ?: Reply(404, "{}")
             if (reply.delayMillis > 0) Thread.sleep(reply.delayMillis)
@@ -97,6 +99,8 @@ class FakeHttpApi {
 
     val url: String get() = "http://127.0.0.1:${server.address.port}"
 
+    fun calls(path: String): Int = callsByPath[path] ?: 0
+
     fun on(path: String, reply: Reply) {
         on(path) { reply }
     }
@@ -113,6 +117,7 @@ class FakeHttpApi {
     fun reset() {
         routes.clear()
         onceRoutes.clear()
+        callsByPath.clear()
         queries.clear()
         requestHeaders.clear()
     }

@@ -57,6 +57,8 @@ import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.transaction.support.TransactionTemplate
+import java.nio.file.Files
+import java.nio.file.Path
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
@@ -64,6 +66,7 @@ import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 
 class PipelineIntegrationTest : IntegrationTest() {
     @Autowired lateinit var jdbc: JdbcTemplate
@@ -327,6 +330,83 @@ class PipelineIntegrationTest : IntegrationTest() {
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    private fun recoveredSnapshots(): Double =
+        meterRegistry.find("option.empty.recovered").tag("job", "snapshot").counter()?.count() ?: 0.0
+
+    @Test
+    fun `스냅샷 첫 응답이 비면 해당 종목만 재요청하고 복구된 응답을 저장한다`() {
+        val path = "/v1beta1/options/snapshots/AAA"
+        stubSnapshots()
+        fakeAlpaca.once(path, Reply(body = """{"snapshots":{}}"""))
+        val recoveredBefore = recoveredSnapshots()
+
+        val context = runSnapshotJob()
+
+        assertThat(context.symbolsOk).isEqualTo(2)
+        assertThat(context.symbolsFailed).isZero()
+        assertThat(fakeAlpaca.calls(path)).isEqualTo(2)
+        assertThat(fakeAlpaca.calls("/v1beta1/options/snapshots/BBB")).isEqualTo(1)
+        assertThat(recoveredSnapshots() - recoveredBefore).isEqualTo(1.0)
+        assertThat(optionDaily.findAll().map { it.underlying }).containsExactlyInAnyOrder("AAA", "AAA", "BBB", "BBB")
+        val files = rawFiles.findAll()
+        assertThat(files.map { it.symbol }).containsExactlyInAnyOrder("AAA", "BBB")
+        val aaaFile = files.single { it.symbol == "AAA" }
+        val body = GZIPInputStream(Files.newInputStream(Path.of(aaaFile.path))).bufferedReader().use { it.readText() }
+        assertThat(body).isEqualTo(snapshotBody("AAA"))
+    }
+
+    @Test
+    fun `스냅샷이 재요청 세 번에도 비면 성공으로 세고 다른 종목만 저장한다`() {
+        val path = "/v1beta1/options/snapshots/AAA"
+        stubSnapshots()
+        fakeAlpaca.on(path, Reply(body = """{"snapshots":{}}"""))
+        val snapshotFailures = {
+            meterRegistry.find("option.failure").tag("job", "snapshot").counters().sumOf { it.count() }
+        }
+        val failuresBefore = snapshotFailures()
+        val recoveredBefore = recoveredSnapshots()
+
+        val context = runSnapshotJob()
+
+        assertThat(context.symbolsOk).isEqualTo(2)
+        assertThat(context.symbolsFailed).isZero()
+        assertThat(context.rowsWritten).isEqualTo(2)
+        assertThat(fakeAlpaca.calls(path)).isEqualTo(4)
+        assertThat(fakeAlpaca.calls("/v1beta1/options/snapshots/BBB")).isEqualTo(1)
+        assertThat(snapshotFailures()).isEqualTo(failuresBefore)
+        assertThat(recoveredSnapshots()).isEqualTo(recoveredBefore)
+        assertThat(optionDaily.findAll()).hasSize(2).allSatisfy { assertThat(it.underlying).isEqualTo("BBB") }
+        assertThat(rawFiles.findAll()).hasSize(1).allSatisfy { assertThat(it.symbol).isEqualTo("BBB") }
+    }
+
+    @Test
+    fun `스냅샷 첫 응답에 행이 있으면 재요청하지 않는다`() {
+        stubSnapshots()
+        val recoveredBefore = recoveredSnapshots()
+
+        val context = runSnapshotJob()
+
+        assertThat(context.symbolsOk).isEqualTo(2)
+        assertThat(context.symbolsFailed).isZero()
+        assertThat(fakeAlpaca.calls("/v1beta1/options/snapshots/AAA")).isEqualTo(1)
+        assertThat(fakeAlpaca.calls("/v1beta1/options/snapshots/BBB")).isEqualTo(1)
+        assertThat(recoveredSnapshots()).isEqualTo(recoveredBefore)
+    }
+
+    @Test
+    fun `계약이 재요청 세 번에도 비면 예외 없이 넘어간다`() {
+        fakeAlpaca.on("/v2/options/contracts", Reply(body = """{"option_contracts":[]}"""))
+
+        val context = runContractJob()
+
+        assertThat(context.symbolsOk).isEqualTo(2)
+        assertThat(context.symbolsFailed).isZero()
+        assertThat(fakeAlpaca.queries.count { it.split('&').contains("underlying_symbols=AAA") }).isEqualTo(4)
+        assertThat(fakeAlpaca.queries.count { it.split('&').contains("underlying_symbols=BBB") }).isEqualTo(4)
+        assertThat(optionDaily.count()).isZero()
+        assertThat(rawFiles.count()).isZero()
     }
 
     private fun seedStock(symbol: String, date: LocalDate, closeRaw: Double, closeAdj: Double = closeRaw, volumeAdj: Long? = null) {

@@ -2,11 +2,11 @@ package com.option.domain.collection.service
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.option.domain.collection.client.AlpacaClient
+import com.option.domain.collection.client.RawResponse
 import com.option.domain.collection.client.doubleOrNull
 import com.option.domain.collection.client.etDateOrNull
 import com.option.domain.collection.client.instantOrNull
 import com.option.domain.collection.client.longOrNull
-import com.option.domain.collection.entity.RawFile
 import com.option.domain.collection.repository.RawFileBatchRepository
 import com.option.domain.market.entity.OptionDaily
 import com.option.domain.market.repository.OptionDailyBatchRepository
@@ -38,22 +38,12 @@ class SnapshotCollector(
 
     // 종목별로 페이지 모으고 저장
     private fun collectSymbol(context: RunContext, symbol: String) {
-        val rows = mutableListOf<OptionDaily>()
-        val files = mutableListOf<RawFile>()
-        alpacaClient.forEachPage(
-            context,
-            "snapshots",
-            "/v1beta1/options/snapshots/$symbol",
-            mapOf("feed" to Feeds.INDICATIVE, "limit" to "1000"),
-        ) { response, page, json ->
-            files += rawFileStore.save(context, response, symbol, page)
-            json.path("snapshots").fields().forEach { (contract, snapshot) ->
-                val row = toRow(symbol, contract, snapshot, context.session, response.receivedAt)
-                if (row != null) {
-                    rows.add(row)
-                }
-            }
+        val (rows, pages) = jobRunner.retryIfEmpty(context, symbol, alpacaProperties.rateLimitWait, { it.first.isEmpty() }) {
+            fetchSnapshots(context, symbol)
         }
+        if (rows.isEmpty()) return
+
+        val files = pages.map { (page, response) -> rawFileStore.save(context, response, symbol, page) }
         val written = jobRunner.inTransaction(context) {
             rawFileBatchRepository.insertAll(files)
             optionDailyBatchRepository.insertSnapshots(rows)
@@ -61,7 +51,28 @@ class SnapshotCollector(
         synchronized(context) { context.rowsWritten += written }
     }
 
+    private fun fetchSnapshots(context: RunContext, symbol: String): Pair<List<OptionDaily>, List<Pair<Int, RawResponse>>> {
+        val rows = mutableListOf<OptionDaily>()
+        val pages = mutableListOf<Pair<Int, RawResponse>>()
+        alpacaClient.forEachPage(
+            context,
+            "snapshots",
+            "/v1beta1/options/snapshots/$symbol",
+            mapOf("feed" to Feeds.INDICATIVE, "limit" to "1000"),
+        ) { response, page, json ->
+            pages.add(page to response)
+            json.path("snapshots").fields().forEach { (contract, snapshot) ->
+                val row = toRow(symbol, contract, snapshot, context.session, response.receivedAt)
+                if (row != null) {
+                    rows.add(row)
+                }
+            }
+        }
+        return rows to pages
+    }
+
     companion object {
+        // 스냅샷에서 계약별 시세 행을 만든다
         fun toRow(
             underlying: String,
             contract: String,
