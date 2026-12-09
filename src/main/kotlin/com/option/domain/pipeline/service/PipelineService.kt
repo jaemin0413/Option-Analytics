@@ -40,9 +40,33 @@ class PipelineService(
         if (!job.background && !tradingCalendarService.calendar().isSession(session)) {
             throw BusinessException(CollectionErrorCode.NOT_TRADING_SESSION, mapOf("session" to session))
         }
+        if (job is SnapshotJob) validateSnapshotWindow(session)
         val context = jobRunner.start(job, session)
         val executor = if (job.background) backgroundExecutor else manualExecutor
-        executor.execute { jobRunner.execute(context) }
+        executor.execute {
+            jobRunner.execute(context) {
+                if (job is SnapshotJob) validateSnapshotWindow(session)
+                job.run(it)
+            }
+        }
+    }
+
+    private fun validateSnapshotWindow(session: LocalDate) {
+        val now = clock.instant()
+        val today = now.atZone(MarketTime.ET).toLocalDate()
+        val closeAt = tradingCalendarService.closeAt(today)
+        val openAt = tradingCalendarService.openAt(today)
+        val allowedSession = when {
+            closeAt != null && !now.isBefore(closeAt) -> today
+            openAt == null || now.isBefore(openAt) -> tradingCalendarService.calendar().prev(today)
+            else -> null
+        }
+        if (session != allowedSession) {
+            throw BusinessException(
+                CollectionErrorCode.SNAPSHOT_WINDOW_CLOSED,
+                mapOf("session" to session, "allowedSession" to allowedSession),
+            )
+        }
     }
 
     // 발표를 확정하고 발표 전에 저장된 판단 기록에 그 발표를 붙인다

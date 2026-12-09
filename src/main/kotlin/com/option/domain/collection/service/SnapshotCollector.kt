@@ -11,8 +11,11 @@ import com.option.domain.collection.repository.RawFileBatchRepository
 import com.option.domain.market.entity.OptionDaily
 import com.option.domain.market.repository.OptionDailyBatchRepository
 import com.option.domain.market.service.UniverseService
+import com.option.domain.market.util.MarketTime
 import com.option.domain.market.util.OccSymbol
 import com.option.domain.market.vo.Feeds
+import com.option.global.apiPayLoad.error.CollectionErrorCode
+import com.option.global.apiPayLoad.exception.BusinessException
 import com.option.global.properties.AlpacaProperties
 import org.springframework.stereotype.Service
 import java.time.Instant
@@ -83,7 +86,19 @@ class SnapshotCollector(
             val occ = OccSymbol.parse(contract) ?: return null
             val bar = snapshot.path("dailyBar")
             val quote = snapshot.path("latestQuote")
+            val trade = snapshot.path("latestTrade")
             val greeks = snapshot.path("greeks")
+            val barDate = bar.etDateOrNull("t")
+            val priceAsOf = quote.instantOrNull("t")
+            val quoteDate = priceAsOf?.atZone(MarketTime.ET)?.toLocalDate()
+            val tradeDate = trade.etDateOrNull("t")
+            val latestDate = maxOf(barDate ?: session, quoteDate ?: session, tradeDate ?: session)
+            if (latestDate.isAfter(session)) {
+                throw BusinessException(
+                    CollectionErrorCode.SNAPSHOT_SESSION_MISMATCH,
+                    mapOf("session" to session, "sourceSession" to latestDate, "contract" to contract),
+                )
+            }
             return OptionDaily(
                 contractSymbol = contract,
                 underlying = underlying,
@@ -94,7 +109,7 @@ class SnapshotCollector(
                 provider = Feeds.PROVIDER_ALPACA,
                 feed = Feeds.INDICATIVE,
                 receivedAt = receivedAt,
-                barDate = bar.etDateOrNull("t"),
+                barDate = barDate,
                 openPrice = bar.doubleOrNull("o"),
                 highPrice = bar.doubleOrNull("h"),
                 lowPrice = bar.doubleOrNull("l"),
@@ -104,14 +119,14 @@ class SnapshotCollector(
                 vwap = bar.doubleOrNull("vw"),
                 bid = quote.doubleOrNull("bp"),
                 ask = quote.doubleOrNull("ap"),
-                lastPrice = snapshot.path("latestTrade").doubleOrNull("p"),
+                lastPrice = trade.doubleOrNull("p"),
                 impliedVol = snapshot.doubleOrNull("impliedVolatility"),
                 delta = greeks.doubleOrNull("delta"),
                 gamma = greeks.doubleOrNull("gamma"),
                 theta = greeks.doubleOrNull("theta"),
                 vega = greeks.doubleOrNull("vega"),
                 rho = greeks.doubleOrNull("rho"),
-                priceAsOf = quote.instantOrNull("t"),
+                priceAsOf = priceAsOf,
             )
         }
     }

@@ -221,6 +221,19 @@ class PipelineIntegrationTest : IntegrationTest() {
     }
 
     @Test
+    fun `요청 세션보다 새로운 시세는 적재하지 않고 다른 종목은 저장한다`() {
+        stubSnapshots()
+        val nextSessionBody = snapshotBody("AAA").replace("2026-10-30T19:59:59Z", "2026-11-02T15:00:00Z")
+        fakeAlpaca.on("/v1beta1/options/snapshots/AAA", Reply(body = nextSessionBody))
+
+        val context = runSnapshotJob()
+
+        assertThat(context.symbolsFailed).isEqualTo(1)
+        assertThat(context.rowsWritten).isEqualTo(2)
+        assertThat(optionDaily.findAll()).hasSize(2).allSatisfy { assertThat(it.underlying).isEqualTo("BBB") }
+    }
+
+    @Test
     fun `계약을 먼저 받으면 같은 계약이 두 번 와도 한 행에 시세와 미결제약정이 모인다`() {
         stubContracts(copies = 2)
         assertThat(runContractJob().symbolsFailed).isZero()
