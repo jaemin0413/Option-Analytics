@@ -8,7 +8,6 @@ import com.option.domain.collection.entity.RawFile
 import com.option.domain.collection.repository.RawFileBatchRepository
 import com.option.domain.market.entity.OptionDaily
 import com.option.domain.market.repository.OptionDailyBatchRepository
-import com.option.domain.market.repository.OptionDailyRepository
 import com.option.domain.market.service.TradingCalendarService
 import com.option.domain.market.service.UniverseService
 import com.option.domain.market.vo.Feeds
@@ -25,7 +24,6 @@ class ContractCollector(
     private val alpacaClient: AlpacaClient,
     private val rawFileStore: RawFileStore,
     private val rawFileBatchRepository: RawFileBatchRepository,
-    private val optionDailyRepository: OptionDailyRepository,
     private val optionDailyBatchRepository: OptionDailyBatchRepository,
     private val alpacaProperties: AlpacaProperties,
     private val universeService: UniverseService,
@@ -64,11 +62,11 @@ class ContractCollector(
             receivedAt = response.receivedAt
         }
 
-        jobRunner.inTransaction(context) {
+        val written = jobRunner.inTransaction(context) {
             rawFileBatchRepository.insertAll(files)
-            val written = applyOi(symbol, contracts, context, calendar, receivedAt)
-            synchronized(context) { context.rowsWritten += written }
+            applyOi(symbol, contracts, context, calendar, receivedAt)
         }
+        synchronized(context) { context.rowsWritten += written }
     }
 
     private fun applyOi(
@@ -79,15 +77,15 @@ class ContractCollector(
         receivedAt: Instant,
     ): Int {
         val session = context.session
-        val rows = optionDailyRepository
-            .findByUnderlyingAndSessionDateAndFeed(underlying, session, Feeds.INDICATIVE)
-            .associateBy { it.contractSymbol }
-        val added = mutableListOf<OptionDaily>()
-        contracts.forEach { node ->
+        val rows = mutableMapOf<String, OptionDaily>()
+        for (node in contracts) {
             val symbol = node.path("symbol").asText()
-            var row = rows[symbol]
+            val openInterest = node.longOrNull("open_interest")
+            val oiDateText = node.textOrNull("open_interest_date")
+            val oiDate = if (oiDateText != null) LocalDate.parse(oiDateText) else null
+            val row = rows[symbol]
             if (row == null) {
-                row = OptionDaily(
+                rows[symbol] = OptionDaily(
                     contractSymbol = symbol,
                     underlying = underlying,
                     expirationDate = LocalDate.parse(node.path("expiration_date").asText()),
@@ -97,17 +95,21 @@ class ContractCollector(
                     provider = Feeds.PROVIDER_ALPACA,
                     feed = Feeds.INDICATIVE,
                     receivedAt = receivedAt,
+                    openInterest = openInterest,
+                    oiAsOfDate = oiDate,
+                    oiDelayDays = oiDate?.let { calendar.countBetween(it, session) },
                 )
-                added.add(row)
+                continue
             }
-            val oiDateText = node.textOrNull("open_interest_date")
-            val oiDate = if (oiDateText != null) LocalDate.parse(oiDateText) else null
-            row.openInterest = node.longOrNull("open_interest")
+
+            // 한 응답에 중복된 계약이 있으면 유효한 최신 OI만 남긴다.
+            val currentOiDate = row.oiAsOfDate
+            val isNewer = currentOiDate != null && oiDate != null && oiDate.isAfter(currentOiDate)
+            if (openInterest == null || (row.openInterest != null && currentOiDate != null && !isNewer)) continue
+            row.openInterest = openInterest
             row.oiAsOfDate = oiDate
-            row.oiDelayDays = if (oiDate != null) calendar.countBetween(oiDate, session) else null
+            row.oiDelayDays = oiDate?.let { calendar.countBetween(it, session) }
         }
-        // 배치사이즈로 묶어서 보내기
-        optionDailyBatchRepository.insertAll(added)
-        return contracts.size
+        return optionDailyBatchRepository.insertContracts(rows.values.toList())
     }
 }

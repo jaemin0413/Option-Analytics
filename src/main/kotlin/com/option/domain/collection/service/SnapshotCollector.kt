@@ -11,8 +11,8 @@ import com.option.domain.collection.repository.RawFileBatchRepository
 import com.option.domain.market.entity.OptionDaily
 import com.option.domain.market.repository.OptionDailyBatchRepository
 import com.option.domain.market.service.UniverseService
-import com.option.domain.market.vo.Feeds
 import com.option.domain.market.util.OccSymbol
+import com.option.domain.market.vo.Feeds
 import com.option.global.properties.AlpacaProperties
 import org.springframework.stereotype.Service
 import java.time.Instant
@@ -54,11 +54,11 @@ class SnapshotCollector(
                 }
             }
         }
-        jobRunner.inTransaction(context) {
+        val written = jobRunner.inTransaction(context) {
             rawFileBatchRepository.insertAll(files)
-            optionDailyBatchRepository.insertAll(rows)
+            optionDailyBatchRepository.insertSnapshots(rows)
         }
-        synchronized(context) { context.rowsWritten += rows.size }
+        synchronized(context) { context.rowsWritten += written }
     }
 
     companion object {
