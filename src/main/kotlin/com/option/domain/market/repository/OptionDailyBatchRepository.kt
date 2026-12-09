@@ -17,9 +17,17 @@ class OptionDailyBatchRepository(
 ) {
 
     fun insertAll(rows: List<OptionDaily>) {
-        if (rows.isEmpty()) return
+        insert(SQL, rows)
+    }
+
+    fun insertSnapshots(rows: List<OptionDaily>): Int = insert(SNAPSHOT_SQL, rows).sumOf { it.sum() }
+
+    fun insertContracts(rows: List<OptionDaily>): Int = insert(CONTRACT_SQL, rows).sumOf { it.sum() }
+
+    private fun insert(sql: String, rows: List<OptionDaily>): Array<IntArray> {
+        if (rows.isEmpty()) return emptyArray()
         val now = clock.instant()
-        jdbcTemplate.batchUpdate(SQL, rows, 1000) { ps, r ->
+        return jdbcTemplate.batchUpdate(sql, rows, 1000) { ps, r ->
             var i = 0
             ps.setString(++i, r.contractSymbol)
             ps.setString(++i, r.underlying)
@@ -70,6 +78,26 @@ class OptionDailyBatchRepository(
                 implied_vol, delta, gamma, theta, vega, rho, price_as_of, open_interest, oi_as_of_date, oi_delay_days,
                 created_at, updated_at
             ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+
+        private const val SNAPSHOT_SQL = SQL + """
+            on conflict (session_date, feed, underlying, contract_symbol) do update set
+                bar_date = excluded.bar_date, open_price = excluded.open_price, high_price = excluded.high_price,
+                low_price = excluded.low_price, close_price = excluded.close_price, volume = excluded.volume,
+                trade_count = excluded.trade_count, vwap = excluded.vwap, bid = excluded.bid, ask = excluded.ask,
+                last_price = excluded.last_price, implied_vol = excluded.implied_vol, delta = excluded.delta,
+                gamma = excluded.gamma, theta = excluded.theta, vega = excluded.vega, rho = excluded.rho,
+                price_as_of = excluded.price_as_of, updated_at = excluded.updated_at
+            where option_daily.price_as_of is null
+        """
+
+        private const val CONTRACT_SQL = SQL + """
+            on conflict (session_date, feed, underlying, contract_symbol) do update set
+                open_interest = excluded.open_interest, oi_as_of_date = excluded.oi_as_of_date,
+                oi_delay_days = excluded.oi_delay_days, updated_at = excluded.updated_at
+            where excluded.open_interest is not null
+              and (option_daily.open_interest is null or option_daily.oi_as_of_date is null
+                   or excluded.oi_as_of_date > option_daily.oi_as_of_date)
         """
     }
 }
