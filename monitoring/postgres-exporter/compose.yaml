@@ -1,0 +1,22 @@
+# .env: DATA_SOURCE_URI=option-postgres:5432/option?sslmode=disable,
+#   DATA_SOURCE_USER=pgexporter, DATA_SOURCE_PASS=<비밀번호>
+name: postgres-exporter
+services:
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
+    container_name: postgres-exporter
+    restart: unless-stopped
+    env_file: .env
+    command: ["--collector.stat_statements"]
+    ports:
+      - "100.85.131.109:9187:9187"
+    networks:
+      - option-db
+    mem_limit: 128m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+networks:
+  option-db:
+    name: option-db_default
+    external: true
