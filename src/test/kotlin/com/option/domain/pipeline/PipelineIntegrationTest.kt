@@ -15,6 +15,7 @@ import com.option.domain.market.entity.MarketSession
 import com.option.domain.market.entity.StockDaily
 import com.option.domain.market.repository.InstrumentRepository
 import com.option.domain.market.repository.MarketSessionRepository
+import com.option.domain.market.repository.OptionDailyBatchRepository
 import com.option.domain.market.repository.OptionDailyRepository
 import com.option.domain.market.repository.StockDailyRepository
 import com.option.domain.market.vo.Feeds
@@ -50,17 +51,26 @@ import io.micrometer.core.instrument.MeterRegistry
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.assertj.core.api.Assertions.within
+import org.awaitility.Awaitility.await
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.transaction.support.TransactionTemplate
+import java.nio.file.Files
+import java.nio.file.Path
+import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 
 class PipelineIntegrationTest : IntegrationTest() {
     @Autowired lateinit var jdbc: JdbcTemplate
+    @Autowired lateinit var transactions: TransactionTemplate
     @Autowired lateinit var pipeline: PipelineService
     @Autowired lateinit var jobRunner: JobRunner
     @Autowired lateinit var snapshotJob: com.option.domain.pipeline.job.SnapshotJob
@@ -75,6 +85,7 @@ class PipelineIntegrationTest : IntegrationTest() {
     @Autowired lateinit var meterRegistry: MeterRegistry
     @Autowired lateinit var rawFiles: RawFileRepository
     @Autowired lateinit var optionDaily: OptionDailyRepository
+    @Autowired lateinit var optionDailyBatch: OptionDailyBatchRepository
     @Autowired lateinit var stockDaily: StockDailyRepository
     @Autowired lateinit var sessions: MarketSessionRepository
     @Autowired lateinit var instruments: InstrumentRepository
@@ -109,11 +120,11 @@ class PipelineIntegrationTest : IntegrationTest() {
         )
     }
 
-    private fun snapshotBody(underlying: String) = """
+    private fun snapshotBody(underlying: String, bid: Int = 2) = """
         {"snapshots":{
-          "${underlying}261106C00100000":{"latestQuote":{"ap":3,"bp":2,"t":"2026-10-30T19:59:59Z"},"impliedVolatility":0.3,
+          "${underlying}261106C00100000":{"latestQuote":{"ap":3,"bp":$bid,"t":"2026-10-30T19:59:59Z"},"impliedVolatility":0.3,
             "greeks":{"gamma":0.02},"dailyBar":{"c":2.5,"h":3,"l":2,"o":2,"n":5,"t":"2026-10-30T04:00:00Z","v":100,"vw":2.4}},
-          "${underlying}261106P00100000":{"latestQuote":{"ap":3,"bp":2},"impliedVolatility":0.32,
+          "${underlying}261106P00100000":{"latestQuote":{"ap":3,"bp":$bid,"t":"2026-10-30T19:59:59Z"},"impliedVolatility":0.32,
             "greeks":{"gamma":0.01},"dailyBar":{"c":2.5,"h":3,"l":2,"o":2,"n":5,"t":"2026-10-30T04:00:00Z","v":50,"vw":2.4}}
         },"next_page_token":null}
     """
@@ -121,6 +132,28 @@ class PipelineIntegrationTest : IntegrationTest() {
     private fun runSnapshotJob(): RunContext {
         val context = jobRunner.start(snapshotJob, session)
         jobRunner.execute(context, snapshotCollector::collect)
+        return context
+    }
+
+    private fun stubSnapshots(bid: Int = 2) {
+        for (symbol in listOf("AAA", "BBB")) {
+            fakeAlpaca.on("/v1beta1/options/snapshots/$symbol", Reply(body = snapshotBody(symbol, bid)))
+        }
+    }
+
+    private fun stubContracts(openInterest: Long? = 1000, oiDate: LocalDate = session.minusDays(1), copies: Int = 1) {
+        fakeAlpaca.on("/v2/options/contracts") { query ->
+            val underlying = query.substringAfter("underlying_symbols=").substringBefore('&')
+            val call = """{"symbol":"${underlying}261106C00100000","expiration_date":"2026-11-06","strike_price":"100","type":"call","open_interest":$openInterest,"open_interest_date":"$oiDate"}"""
+            val put = """{"symbol":"${underlying}261106P00100000","expiration_date":"2026-11-06","strike_price":"100","type":"put","open_interest":$openInterest,"open_interest_date":"$oiDate"}"""
+            val contracts = List(copies) { "$call,$put" }.joinToString(",")
+            Reply(body = """{"option_contracts":[$contracts],"next_page_token":null}""")
+        }
+    }
+
+    private fun runContractJob(): RunContext {
+        val context = jobRunner.start(contractJob, session)
+        jobRunner.execute(context, contractCollector::collect)
         return context
     }
 
@@ -173,15 +206,220 @@ class PipelineIntegrationTest : IntegrationTest() {
     }
 
     @Test
-    fun `같은 날을 다시 돌리면 막는 장치가 없어서 옵션 행이 두 번 쌓인다`() {
-        fakeAlpaca.on("/v1beta1/options/snapshots/AAA", Reply(body = snapshotBody("AAA")))
-        fakeAlpaca.on("/v1beta1/options/snapshots/BBB", Reply(body = snapshotBody("BBB")))
-        runSnapshotJob()
+    fun `같은 날 스냅샷을 다시 돌려도 네 행에 처음 받은 시세가 남는다`() {
+        stubSnapshots()
+        assertThat(runSnapshotJob().rowsWritten).isEqualTo(4)
 
+        stubSnapshots(bid = 1)
         val again = runSnapshotJob()
 
         assertThat(again.symbolsFailed).isZero()
-        assertThat(optionDaily.count()).isEqualTo(8)
+        assertThat(again.rowsWritten).isZero()
+        val rows = optionDaily.findAll()
+        assertThat(rows).hasSize(4).allSatisfy { assertThat(it.bid).isEqualTo(2.0) }
+        assertThat(optionDailyBatch.insertSnapshots(rows)).isZero()
+    }
+
+    @Test
+    fun `요청 세션보다 새로운 시세는 적재하지 않고 다른 종목은 저장한다`() {
+        stubSnapshots()
+        val nextSessionBody = snapshotBody("AAA").replace("2026-10-30T19:59:59Z", "2026-11-02T15:00:00Z")
+        fakeAlpaca.on("/v1beta1/options/snapshots/AAA", Reply(body = nextSessionBody))
+
+        val context = runSnapshotJob()
+
+        assertThat(context.symbolsFailed).isEqualTo(1)
+        assertThat(context.rowsWritten).isEqualTo(2)
+        assertThat(optionDaily.findAll()).hasSize(2).allSatisfy { assertThat(it.underlying).isEqualTo("BBB") }
+    }
+
+    @Test
+    fun `계약을 먼저 받으면 같은 계약이 두 번 와도 한 행에 시세와 미결제약정이 모인다`() {
+        stubContracts(copies = 2)
+        assertThat(runContractJob().symbolsFailed).isZero()
+        assertThat(optionDaily.findAll()).hasSize(4).allSatisfy {
+            assertThat(it.openInterest).isEqualTo(1000)
+            assertThat(it.bid).isNull()
+        }
+
+        stubSnapshots()
+        assertThat(runSnapshotJob().rowsWritten).isEqualTo(4)
+
+        assertThat(optionDaily.findAll()).hasSize(4).allSatisfy {
+            assertThat(it.openInterest).isEqualTo(1000)
+            assertThat(it.oiAsOfDate).isEqualTo(session.minusDays(1))
+            assertThat(it.oiDelayDays).isEqualTo(1)
+            assertThat(it.bid).isEqualTo(2.0)
+            assertThat(it.priceAsOf).isNotNull()
+        }
+    }
+
+    @Test
+    fun `스냅샷을 먼저 받으면 같은 행의 시세가 유지되고 미결제약정이 붙는다`() {
+        stubSnapshots()
+        assertThat(runSnapshotJob().rowsWritten).isEqualTo(4)
+        stubContracts()
+        assertThat(runContractJob().symbolsFailed).isZero()
+
+        assertThat(optionDaily.findAll()).hasSize(4).allSatisfy {
+            assertThat(it.bid).isEqualTo(2.0)
+            assertThat(it.priceAsOf).isNotNull()
+            assertThat(it.openInterest).isEqualTo(1000)
+            assertThat(it.oiAsOfDate).isEqualTo(session.minusDays(1))
+            assertThat(it.oiDelayDays).isEqualTo(1)
+        }
+    }
+
+    @Test
+    fun `계약을 다시 받을 때 미결제약정이 비어 있으면 기존 값과 기준일이 남는다`() {
+        stubContracts()
+        assertThat(runContractJob().symbolsFailed).isZero()
+
+        stubContracts(openInterest = null, oiDate = session)
+        assertThat(runContractJob().symbolsFailed).isZero()
+
+        assertThat(optionDaily.findAll()).hasSize(4).allSatisfy {
+            assertThat(it.openInterest).isEqualTo(1000)
+            assertThat(it.oiAsOfDate).isEqualTo(session.minusDays(1))
+            assertThat(it.oiDelayDays).isEqualTo(1)
+        }
+    }
+
+    @Test
+    fun `계약을 다시 받으면 기준일이 더 최근인 미결제약정만 반영한다`() {
+        stubContracts()
+        assertThat(runContractJob().symbolsFailed).isZero()
+
+        stubContracts(openInterest = 2000, oiDate = session)
+        assertThat(runContractJob().symbolsFailed).isZero()
+        stubContracts(openInterest = 3000, oiDate = session)
+        assertThat(runContractJob().symbolsFailed).isZero()
+        stubContracts(openInterest = 4000, oiDate = session.minusDays(1))
+        assertThat(runContractJob().symbolsFailed).isZero()
+
+        assertThat(optionDaily.findAll()).hasSize(4).allSatisfy {
+            assertThat(it.openInterest).isEqualTo(2000)
+            assertThat(it.oiAsOfDate).isEqualTo(session)
+            assertThat(it.oiDelayDays).isZero()
+        }
+    }
+
+    @Test
+    fun `동시에 계약을 적재해도 최신 미결제약정 값과 기준일이 함께 남는다`() {
+        stubContracts(oiDate = session.minusDays(2))
+        assertThat(runContractJob().rowsWritten).isEqualTo(4)
+        stubContracts(oiDate = session)
+
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val competingJob = requireNotNull(transactions.execute {
+                jdbc.update(
+                    "update option_daily set open_interest = 2000, oi_as_of_date = ?, oi_delay_days = 1",
+                    session.minusDays(1),
+                )
+                val job = executor.submit<RunContext> { runContractJob() }
+                await().atMost(Duration.ofSeconds(10)).until {
+                    jdbc.queryForObject(
+                        """
+                        select exists (
+                            select 1 from pg_stat_activity
+                            where wait_event_type = 'Lock' and query ilike '%option_daily%'
+                        )
+                        """,
+                        Boolean::class.java,
+                    ) == true
+                }
+                job
+            })
+
+            val context = competingJob.get(10, TimeUnit.SECONDS)
+            assertThat(context.symbolsFailed).isZero()
+            assertThat(context.rowsWritten).isEqualTo(4)
+            assertThat(optionDaily.findAll()).hasSize(4).allSatisfy {
+                assertThat(it.openInterest).isEqualTo(1000)
+                assertThat(it.oiAsOfDate).isEqualTo(session)
+                assertThat(it.oiDelayDays).isZero()
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    private fun recoveredSnapshots(): Double =
+        meterRegistry.find("option.empty.recovered").tag("job", "snapshot").counter()?.count() ?: 0.0
+
+    @Test
+    fun `스냅샷 첫 응답이 비면 해당 종목만 재요청하고 복구된 응답을 저장한다`() {
+        val path = "/v1beta1/options/snapshots/AAA"
+        stubSnapshots()
+        fakeAlpaca.once(path, Reply(body = """{"snapshots":{}}"""))
+        val recoveredBefore = recoveredSnapshots()
+
+        val context = runSnapshotJob()
+
+        assertThat(context.symbolsOk).isEqualTo(2)
+        assertThat(context.symbolsFailed).isZero()
+        assertThat(fakeAlpaca.calls(path)).isEqualTo(2)
+        assertThat(fakeAlpaca.calls("/v1beta1/options/snapshots/BBB")).isEqualTo(1)
+        assertThat(recoveredSnapshots() - recoveredBefore).isEqualTo(1.0)
+        assertThat(optionDaily.findAll().map { it.underlying }).containsExactlyInAnyOrder("AAA", "AAA", "BBB", "BBB")
+        val files = rawFiles.findAll()
+        assertThat(files.map { it.symbol }).containsExactlyInAnyOrder("AAA", "BBB")
+        val aaaFile = files.single { it.symbol == "AAA" }
+        val body = GZIPInputStream(Files.newInputStream(Path.of(aaaFile.path))).bufferedReader().use { it.readText() }
+        assertThat(body).isEqualTo(snapshotBody("AAA"))
+    }
+
+    @Test
+    fun `스냅샷이 재요청 세 번에도 비면 성공으로 세고 다른 종목만 저장한다`() {
+        val path = "/v1beta1/options/snapshots/AAA"
+        stubSnapshots()
+        fakeAlpaca.on(path, Reply(body = """{"snapshots":{}}"""))
+        val snapshotFailures = {
+            meterRegistry.find("option.failure").tag("job", "snapshot").counters().sumOf { it.count() }
+        }
+        val failuresBefore = snapshotFailures()
+        val recoveredBefore = recoveredSnapshots()
+
+        val context = runSnapshotJob()
+
+        assertThat(context.symbolsOk).isEqualTo(2)
+        assertThat(context.symbolsFailed).isZero()
+        assertThat(context.rowsWritten).isEqualTo(2)
+        assertThat(fakeAlpaca.calls(path)).isEqualTo(4)
+        assertThat(fakeAlpaca.calls("/v1beta1/options/snapshots/BBB")).isEqualTo(1)
+        assertThat(snapshotFailures()).isEqualTo(failuresBefore)
+        assertThat(recoveredSnapshots()).isEqualTo(recoveredBefore)
+        assertThat(optionDaily.findAll()).hasSize(2).allSatisfy { assertThat(it.underlying).isEqualTo("BBB") }
+        assertThat(rawFiles.findAll()).hasSize(1).allSatisfy { assertThat(it.symbol).isEqualTo("BBB") }
+    }
+
+    @Test
+    fun `스냅샷 첫 응답에 행이 있으면 재요청하지 않는다`() {
+        stubSnapshots()
+        val recoveredBefore = recoveredSnapshots()
+
+        val context = runSnapshotJob()
+
+        assertThat(context.symbolsOk).isEqualTo(2)
+        assertThat(context.symbolsFailed).isZero()
+        assertThat(fakeAlpaca.calls("/v1beta1/options/snapshots/AAA")).isEqualTo(1)
+        assertThat(fakeAlpaca.calls("/v1beta1/options/snapshots/BBB")).isEqualTo(1)
+        assertThat(recoveredSnapshots()).isEqualTo(recoveredBefore)
+    }
+
+    @Test
+    fun `계약이 재요청 세 번에도 비면 예외 없이 넘어간다`() {
+        fakeAlpaca.on("/v2/options/contracts", Reply(body = """{"option_contracts":[]}"""))
+
+        val context = runContractJob()
+
+        assertThat(context.symbolsOk).isEqualTo(2)
+        assertThat(context.symbolsFailed).isZero()
+        assertThat(fakeAlpaca.queries.count { it.split('&').contains("underlying_symbols=AAA") }).isEqualTo(4)
+        assertThat(fakeAlpaca.queries.count { it.split('&').contains("underlying_symbols=BBB") }).isEqualTo(4)
+        assertThat(optionDaily.count()).isZero()
+        assertThat(rawFiles.count()).isZero()
     }
 
     private fun seedStock(symbol: String, date: LocalDate, closeRaw: Double, closeAdj: Double = closeRaw, volumeAdj: Long? = null) {
@@ -398,7 +636,7 @@ class PipelineIntegrationTest : IntegrationTest() {
         fakeAlpaca.on("/v1beta1/options/snapshots/AAA", Reply(body = snapshotBody("AAA")))
         fakeAlpaca.on("/v1beta1/options/snapshots/BBB", Reply(429))
         runSnapshotJob()
-        // 두 번째 시도: BBB는 성공하고 AAA는 유니크 충돌로 실패한다.
+        // 두 번째 시도에 BBB를 채우고 AAA의 시세는 유지한다
         fakeAlpaca.on("/v1beta1/options/snapshots/BBB", Reply(body = snapshotBody("BBB")))
         runSnapshotJob()
 

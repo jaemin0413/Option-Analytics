@@ -5,6 +5,7 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.context.jdbc.Sql
 import org.testcontainers.containers.PostgreSQLContainer
 import java.net.InetSocketAddress
 import java.nio.file.Files
@@ -12,6 +13,15 @@ import java.nio.file.Files
 // 컨테이너와 가짜 외부 API는 테스트 전체에서 하나만 띄운다. H2로는 ON CONFLICT와 FOR SHARE를 재현할 수 없다.
 @SpringBootTest
 @AutoConfigureMockMvc
+@Sql(
+    statements = [
+        """
+        create unique index if not exists uq_option_daily_session_feed_underlying_contract
+        on option_daily (session_date, feed, underlying, contract_symbol);
+        """,
+    ],
+    executionPhase = Sql.ExecutionPhase.BEFORE_TEST_CLASS,
+)
 abstract class IntegrationTest {
     companion object {
         private val postgres = PostgreSQLContainer("postgres:16-alpine").apply { start() }
@@ -55,17 +65,20 @@ class FakeHttpApi {
     // dripMillis를 주면 본문을 나눠 보내 전체 시간만 길고 멈추지는 않는 느린 전송을 만든다.
     data class Reply(val status: Int = 200, val body: String = "{}", val delayMillis: Long = 0, val dripMillis: Long = 0)
 
-    private val routes = java.util.concurrent.ConcurrentHashMap<String, Reply>()
+    private val routes = java.util.concurrent.ConcurrentHashMap<String, (String) -> Reply>()
     private val onceRoutes = java.util.concurrent.ConcurrentHashMap<String, java.util.Queue<Reply>>()
+    private val callsByPath = java.util.concurrent.ConcurrentHashMap<String, Int>()
     val queries = java.util.concurrent.CopyOnWriteArrayList<String>()
     val requestHeaders = java.util.concurrent.ConcurrentHashMap<String, Map<String, List<String>>>()
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
         executor = java.util.concurrent.Executors.newCachedThreadPool()
         createContext("/") { exchange ->
-            queries += exchange.requestURI.query.orEmpty()
+            val query = exchange.requestURI.query.orEmpty()
+            queries += query
             val path = exchange.requestURI.path
+            callsByPath.merge(path, 1, Int::plus)
             requestHeaders[path] = exchange.requestHeaders.entries.associate { (k, v) -> k.lowercase() to v.toList() }
-            val reply = onceRoutes[path]?.poll() ?: routes[path] ?: Reply(404, "{}")
+            val reply = onceRoutes[path]?.poll() ?: routes[path]?.invoke(query) ?: Reply(404, "{}")
             if (reply.delayMillis > 0) Thread.sleep(reply.delayMillis)
             val bytes = reply.body.toByteArray()
             exchange.sendResponseHeaders(reply.status, bytes.size.toLong())
@@ -86,7 +99,13 @@ class FakeHttpApi {
 
     val url: String get() = "http://127.0.0.1:${server.address.port}"
 
+    fun calls(path: String): Int = callsByPath[path] ?: 0
+
     fun on(path: String, reply: Reply) {
+        on(path) { reply }
+    }
+
+    fun on(path: String, reply: (String) -> Reply) {
         routes[path] = reply
     }
 
@@ -98,6 +117,7 @@ class FakeHttpApi {
     fun reset() {
         routes.clear()
         onceRoutes.clear()
+        callsByPath.clear()
         queries.clear()
         requestHeaders.clear()
     }

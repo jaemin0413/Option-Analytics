@@ -3,3 +3,8 @@
   scrape_interval: 30s
   static_configs:
     - targets: ["100.66.12.112:8091"]
+- job_name: postgres
+  scrape_interval: 30s
+  static_configs:
+    - targets: ["100.85.131.109:9187"]
+      labels: {vm: data2}

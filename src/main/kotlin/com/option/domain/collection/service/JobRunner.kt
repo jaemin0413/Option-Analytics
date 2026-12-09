@@ -30,6 +30,10 @@ class JobRunner(
 ) {
     private val logger = LoggerFactory.getLogger(javaClass)
 
+    companion object {
+        private const val EMPTY_RETRIES = 3
+    }
+
     // 지금 도는 작업 수다. 배포 스크립트가 이 값이 0일 때만 앱을 재시작한다.
     private val running = meterRegistry.gauge("option.job.running", AtomicInteger(0))!!
 
@@ -83,6 +87,37 @@ class JobRunner(
         } finally {
             pool.shutdown()
         }
+    }
+
+    // 종목 응답이 0건이면 그 종목만 다시 받고, 끝까지 0건이면 계약이 없는 종목으로 본다.
+    fun <T> retryIfEmpty(
+        context: RunContext,
+        symbol: String,
+        wait: Duration,
+        isEmpty: (T) -> Boolean,
+        fetch: () -> T,
+    ): T {
+        var result = fetch()
+        if (!isEmpty(result)) return result
+
+        for (attempt in 1..EMPTY_RETRIES) {
+            Thread.sleep(wait.toMillis())
+            result = fetch()
+            if (!isEmpty(result)) {
+                meterRegistry.counter("option.empty.recovered", "job", context.job.name).increment()
+                logger.warn(
+                    "job={} session={} symbol={} 0건 응답이 {}번째 재요청에서 복구됨",
+                    context.job.name, context.session, symbol, attempt,
+                )
+                return result
+            }
+        }
+
+        logger.info(
+            "job={} session={} symbol={} 재요청 {}회 뒤에도 0건, 계약 없는 종목으로 봄",
+            context.job.name, context.session, symbol, EMPTY_RETRIES,
+        )
+        return result
     }
 
     // 적재 측정용
