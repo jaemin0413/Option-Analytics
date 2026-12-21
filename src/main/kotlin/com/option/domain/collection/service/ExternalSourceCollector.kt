@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.option.domain.collection.client.PublicDataClient
 import com.option.domain.collection.client.RawResponse
 import com.option.domain.collection.repository.RawFileRepository
+import com.option.domain.collection.vo.causeChain
 import com.option.domain.market.entity.EventCalendar
 import com.option.domain.market.entity.MacroDaily
 import com.option.domain.market.repository.EventCalendarRepository
@@ -30,6 +31,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
+import java.util.concurrent.CancellationException
 
 // 외부 소스
 @Service
@@ -54,19 +56,19 @@ class ExternalSourceCollector(
     fun collect(context: RunContext, today: LocalDate) {
         syncInstruments(context, today)
         collectFred(context, today.minusDays(FRED_DAILY_LOOKBACK_DAYS))
-        jobRunner.isolated(context, "CBOE:PCR") { collectCboePcr(context, context.session) }
+        jobRunner.auxiliary(context, "CBOE:PCR") { collectCboePcr(context, context.session) }
         listOf(MacroSeries.VVIX, MacroSeries.SKEW, MacroSeries.VIX_9D).forEach { name ->
-            jobRunner.isolated(context, "CBOE:$name") { collectCboeHistory(context, name) }
+            jobRunner.auxiliary(context, "CBOE:$name") { collectCboeHistory(context, name) }
         }
-        jobRunner.isolated(context, "CNN:FEAR_GREED") { collectCnn(context, today) }
-        jobRunner.isolated(context, "FED:FOMC") { collectFomc(context, today) }
+        jobRunner.auxiliary(context, "CNN:FEAR_GREED") { collectCnn(context, today) }
+        jobRunner.auxiliary(context, "FED:FOMC") { collectFomc(context, today) }
         collectFredReleases(context, today)
         collectEarnings(context, today)
     }
 
     // 종목 양식에 맞추기
     fun syncInstruments(context: RunContext, today: LocalDate) {
-        jobRunner.isolated(context, "SPDR:SPY") {
+        jobRunner.auxiliary(context, "SPDR:SPY") {
             val response = publicDataClient.get(context, "spdr_holdings", publicSourceProperties.spdrHoldingsUrl)
             val holdings = parseHoldings(response.body)
             // 파일 형식이 바뀌어서 몇 개만 읽혔을 때 구성종목이 날아가지 않게 막는다.
@@ -90,7 +92,7 @@ class ExternalSourceCollector(
             MacroSeries.VIX_3M, MacroSeries.IG_SPREAD, MacroSeries.CCC_SPREAD, MacroSeries.T10Y3M,
             MacroSeries.T10Y2Y, MacroSeries.NFCI, MacroSeries.STLFSI, MacroSeries.DOLLAR,
         ).forEach { series ->
-            jobRunner.isolated(context, "FRED:$series") {
+            jobRunner.auxiliary(context, "FRED:$series") {
                 val response = publicDataClient.get(
                     context,
                     "fred_observations",
@@ -153,7 +155,8 @@ class ExternalSourceCollector(
             logger.warn("CNN 직접 수집 응답에 유효한 날짜 행이 없어 미러로 폴백한다")
             null
         } catch (e: Exception) {
-            logger.warn("CNN 직접 수집 실패, 미러로 폴백 시도: {}", e.message)
+            rethrowIfInterrupted(e)
+            logger.warn("CNN 직접 수집 실패, 미러로 폴백 시도: {}", safeMessage(e))
             e
         }
 
@@ -165,6 +168,7 @@ class ExternalSourceCollector(
         val fallback = try {
             publicDataClient.get(context, "cnn_fear_greed_mirror", publicSourceProperties.cnnFearGreedFallbackUrl)
         } catch (e: Exception) {
+            rethrowIfInterrupted(e)
             if (primaryError != null) e.addSuppressed(primaryError)
             throw e
         }
@@ -184,6 +188,13 @@ class ExternalSourceCollector(
         context.addNote("CNN 직접 수집 실패로 미러(${parsed.size}건)에서 보완")
     }
 
+    // 폴백으로 삼키면 잡 취소가 사라지므로 인터럽트·취소는 그대로 올린다
+    private fun rethrowIfInterrupted(e: Exception) {
+        val chain = e.causeChain()
+        if (chain.any { it is InterruptedException }) Thread.currentThread().interrupt()
+        if (chain.any { it is InterruptedException || it is CancellationException }) throw e
+    }
+
     // fomc 일정 저장
     private fun collectFomc(context: RunContext, today: LocalDate) {
         val response = publicDataClient.get(context, "fed_calendar", publicSourceProperties.fedCalendarUrl)
@@ -196,7 +207,7 @@ class ExternalSourceCollector(
     private fun collectFredReleases(context: RunContext, today: LocalDate) {
         if (fredProperties.apiKey.isBlank()) return
         listOf(EventType.CPI to CPI_RELEASE_ID, EventType.JOBS to JOBS_RELEASE_ID).forEach { (type, releaseId) ->
-            jobRunner.isolated(context, "FRED:release:$type") {
+            jobRunner.auxiliary(context, "FRED:release:$type") {
                 val response = publicDataClient.get(
                     context,
                     "fred_release_dates",
@@ -224,12 +235,14 @@ class ExternalSourceCollector(
             context.addNote("Finnhub 키 없음: 실적일 건너뜀")
             return
         }
-        val universe = universeService.symbols().toSet()
-        val sessions = tradingCalendarService.calendar()
+        // 준비 조회 실패는 부가 실패 한 건으로 세고 실적일만 건너뛴다
+        var setup: Pair<Set<String>, SessionCalendar>? = null
+        jobRunner.auxiliary(context, "FINNHUB:SETUP") { setup = universeService.symbols().toSet() to tradingCalendarService.calendar() }
+        val (universe, sessions) = setup ?: return
         val fetched = mutableListOf<EventCalendar>()
         var completeDays = 0
         (0..EARNINGS_LOOKAHEAD_DAYS).map(today::plusDays).forEach { date ->
-            jobRunner.isolated(context, "FINNHUB:$date") {
+            jobRunner.auxiliary(context, "FINNHUB:$date") {
                 val response = publicDataClient.get(
                     context,
                     "finnhub_earnings",
@@ -251,7 +264,7 @@ class ExternalSourceCollector(
             }
         }
         if (completeDays.toLong() == EARNINGS_LOOKAHEAD_DAYS + 1) {
-            removeMovedEarnings(context, sessions, today, fetched)
+            jobRunner.auxiliary(context, "FINNHUB:CLEANUP") { removeMovedEarnings(context, sessions, today, fetched) }
         }
     }
 

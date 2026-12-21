@@ -62,12 +62,16 @@ class SnapshotCollector(
             "snapshots",
             "/v1beta1/options/snapshots/$symbol",
             mapOf("feed" to Feeds.INDICATIVE, "limit" to "1000"),
+            symbol = symbol,
         ) { response, page, json ->
             pages.add(page to response)
             json.path("snapshots").fields().forEach { (contract, snapshot) ->
                 val row = toRow(symbol, contract, snapshot, context.session, response.receivedAt)
                 if (row != null) {
                     rows.add(row)
+                } else {
+                    // 대표 사유는 첫 건만 남기고 건수는 센다
+                    if (context.count("occ_skipped") == 1L) context.addNote("OCC 형식 불일치 제외 예: $contract")
                 }
             }
         }

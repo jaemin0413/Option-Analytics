@@ -25,7 +25,7 @@ class ContractJob(
 
     override fun run(context: RunContext) {
         val today = clock.instant().atZone(MarketTime.KST).toLocalDate()
-        jobRunner.isolated(context, "CALENDAR") { bootstrapCollector.syncCalendar(context, today) }
+        jobRunner.auxiliary(context, "CALENDAR") { bootstrapCollector.syncCalendar(context, today) }
         contractCollector.collect(context)
         externalSourceCollector.collect(context, today)
     }

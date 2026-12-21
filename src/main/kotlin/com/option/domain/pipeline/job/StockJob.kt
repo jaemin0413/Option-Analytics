@@ -27,8 +27,9 @@ class StockJob(
         val previous = calendar.prev(context.session) ?: context.session.minusDays(1)
         val changed = stockBarCollector.collectSession(context, previous, tradingCalendarService.closeAt(context.session))
         // 수정 종가가 바뀌었거나 과거 봉이 새로 들어온 종목은 수익률을 전 기간 다시 쌓는다
-        changed.forEach { symbol -> jobRunner.isolated(context, "FORWARD:$symbol") { forwardReturnService.rebuild(symbol, calendar) } }
+        // 수익률과 채점은 부가 작업이라 실패해도 일봉 수집의 성패를 바꾸지 않는다
+        changed.forEach { symbol -> jobRunner.auxiliary(context, "FORWARD:$symbol") { forwardReturnService.rebuild(symbol, calendar) } }
         forwardReturnService.refreshAll(context)
-        jobRunner.isolated(context, "SCORING") { scoringService.scoreSession(context.session) }
+        jobRunner.auxiliary(context, "SCORING") { scoringService.scoreSession(context.session) }
     }
 }

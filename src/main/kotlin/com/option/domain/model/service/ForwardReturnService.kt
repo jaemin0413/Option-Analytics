@@ -25,9 +25,12 @@ class ForwardReturnService(
     // 일봉 수집 직후 매일 부른다. 종목 하나가 실패해도 다음 종목으로 넘어간다
     // 종목 범위는 universe 그대로다
     fun refreshAll(context: RunContext) {
-        val calendar = tradingCalendarService.calendar()
-        universeService.symbols().forEach { symbol ->
-            jobRunner.isolated(context, "FORWARD:$symbol") { refresh(symbol, calendar) }
+        // 준비 조회가 실패하면 부가 실패 한 건으로 세고 수익률 갱신만 건너뛴다
+        var setup: Pair<List<String>, SessionCalendar>? = null
+        jobRunner.auxiliary(context, "FORWARD:SETUP") { setup = universeService.symbols() to tradingCalendarService.calendar() }
+        val (symbols, calendar) = setup ?: return
+        symbols.forEach { symbol ->
+            jobRunner.auxiliary(context, "FORWARD:$symbol") { refresh(symbol, calendar) }
         }
     }
 
