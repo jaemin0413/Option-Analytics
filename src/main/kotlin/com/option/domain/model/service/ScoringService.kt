@@ -32,7 +32,6 @@ class ScoringService(
     private val stockDailyRepository: StockDailyRepository,
     private val tradingCalendarService: TradingCalendarService,
     private val universeService: UniverseService,
-    private val hitRateService: HitRateService,
     private val transactionTemplate: TransactionTemplate,
 ) {
     private data class Key(val publicationId: Long?, val userId: Long?, val symbol: String, val subject: String, val horizon: Horizon)
@@ -76,8 +75,6 @@ class ScoringService(
             scoreBatchRepository.insertAll(fresh)
             fresh.size
         } ?: 0
-        // 커밋한 뒤에 비워야 옛 스냅샷으로 계산한 성적이 캐시에 다시 들어가지 않는다
-        hitRateService.clearCache()
         return saved
     }
 

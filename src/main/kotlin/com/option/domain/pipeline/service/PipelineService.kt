@@ -10,6 +10,7 @@ import com.option.domain.market.service.TradingCalendarService
 import com.option.domain.market.util.MarketTime
 import com.option.domain.model.service.HitRateService
 import com.option.domain.model.service.PublishService
+import com.option.domain.model.vo.HitRateMode
 import com.option.domain.collection.job.Job
 import com.option.domain.pipeline.job.SnapshotJob
 import com.option.domain.pipeline.job.StockJob
@@ -151,9 +152,9 @@ class PipelineService(
             synchronized(lock) {
                 warnUnconfirmedInputs(session)
                 publishService.publish(session)
+                // 늦게 공개된 날이 이미 계산된 과거 성적에서 빠지지 않게 한다. 판단 기록이 실패해도 비운다
+                hitRateService.clearCache(HitRateMode.LIVE)
                 journalService.attachPublication(session)
-                // 늦게 공개된 날이 이미 계산된 과거 성적에서 빠지지 않게 한다
-                hitRateService.clearCache()
             }
         } finally {
             publishLocks.compute(session) { _, held -> if (--held!!.users == 0) null else held }

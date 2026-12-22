@@ -10,7 +10,10 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import com.option.domain.collection.vo.FailureCategory
 import com.option.domain.collection.vo.RunStatus
+import com.option.domain.journal.service.JournalService
 import com.option.domain.market.service.TradingCalendarService
+import com.option.domain.model.service.HitRateService
+import com.option.domain.model.vo.HitRateMode
 import com.option.domain.model.service.PublishService
 import org.junit.jupiter.api.Test
 import org.mockito.kotlin.doThrow
@@ -30,6 +33,7 @@ import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyNoInteractions
+import org.mockito.kotlin.verifyNoMoreInteractions
 import org.mockito.kotlin.whenever
 import org.springframework.core.task.TaskExecutor
 import java.time.Clock
@@ -273,5 +277,18 @@ class PipelineServiceTest {
         }
 
         assertThat(maxInside.get()).isEqualTo(1)
+    }
+
+    @Test
+    fun `판단 기록 붙이기가 실패해도 발표하면 LIVE 과거 성적은 비운다`() {
+        val journalService = mock<JournalService>()
+        val hitRateService = mock<HitRateService>()
+        whenever(journalService.attachPublication(today)).thenThrow(IllegalStateException("boom"))
+        val pipeline = PipelineService(mock(), mock(), journalService, hitRateService, calendar(), mock(), mock(), Clock.fixed(afterClose, ZoneOffset.UTC))
+
+        assertThrows<IllegalStateException> { pipeline.publish(today) }
+
+        verify(hitRateService).clearCache(HitRateMode.LIVE)
+        verifyNoMoreInteractions(hitRateService)
     }
 }
