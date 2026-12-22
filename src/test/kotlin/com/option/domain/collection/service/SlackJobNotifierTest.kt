@@ -14,16 +14,28 @@ import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class SlackJobNotifierTest {
     private val bodies = CopyOnWriteArrayList<String>()
     private var delayMs = 0L
+    private var bodyLatch: CountDownLatch? = null
     private var code = 200
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
         createContext("/hook") { ex ->
             bodies += ex.requestBody.readBytes().decodeToString()
             if (delayMs > 0) Thread.sleep(delayMs)
-            runCatching { ex.sendResponseHeaders(code, -1) }
+            val latch = bodyLatch
+            if (latch != null) {
+                runCatching {
+                    ex.sendResponseHeaders(code, 10)
+                    ex.responseBody.flush()
+                    latch.await(5, TimeUnit.SECONDS)
+                }
+            } else {
+                runCatching { ex.sendResponseHeaders(code, -1) }
+            }
             ex.close()
         }
         start()
@@ -94,6 +106,20 @@ class SlackJobNotifierTest {
         SlackJobNotifier(url, Duration.ofMillis(200)).notify(context, partial, Duration.ZERO)
 
         assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(2))
+    }
+
+    @Test
+    fun `응답 헤더 뒤에 본문 전송이 멈춰도 제한 시간 안에 취소하고 돌아온다`() {
+        val latch = CountDownLatch(1)
+        bodyLatch = latch
+        try {
+            val started = System.nanoTime()
+            SlackJobNotifier(url, Duration.ofMillis(200)).notify(context, partial, Duration.ZERO)
+
+            assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(2))
+        } finally {
+            latch.countDown()
+        }
     }
 
     @Test

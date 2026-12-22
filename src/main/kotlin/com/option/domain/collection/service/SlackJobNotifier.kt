@@ -12,6 +12,9 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 // 일일 잡이 PARTIAL/FAILED로 끝났을 때 Slack으로 요약 한 건을 보낸다. 실패해도 예외를 밖으로 내지 않는다.
 @Component
@@ -33,11 +36,24 @@ class SlackJobNotifier(
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(mapOf("text" to text(context, result, duration)))))
                 .build()
-            val status = http.send(request, HttpResponse.BodyHandlers.discarding()).statusCode()
+            // HttpRequest.timeout은 응답 헤더까지만 제한하므로 본문 수신 완료까지 전체 제한 시간을 둔다
+            val future = http.sendAsync(request, HttpResponse.BodyHandlers.discarding())
+            val status = try {
+                future.get(timeout.toNanos(), TimeUnit.NANOSECONDS).statusCode()
+            } catch (e: TimeoutException) {
+                future.cancel(true)
+                throw e
+            } catch (e: InterruptedException) {
+                future.cancel(true)
+                throw e
+            }
             if (status !in 200..299) logger.warn("runId={} Slack 알림 실패 status={}", context.runId, status)
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             logger.warn("runId={} Slack 알림 중 인터럽트", context.runId)
+        } catch (e: ExecutionException) {
+            val cause = e.cause ?: e
+            logger.warn("runId={} Slack 알림 실패 {}", context.runId, cause.javaClass.simpleName)
         } catch (e: Exception) {
             logger.warn("runId={} Slack 알림 실패 {}", context.runId, e.javaClass.simpleName)
         }

@@ -9,6 +9,7 @@ import com.option.domain.collection.service.StageFailure
 import com.option.domain.collection.service.checkWindow
 import com.option.domain.collection.vo.FailureCategory
 import com.option.domain.collection.vo.causeChain
+import com.option.global.apiPayLoad.exception.BusinessException
 import com.option.global.properties.AlpacaProperties
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Timer
@@ -136,7 +137,10 @@ class AlpacaClient(
         val used = mutableMapOf<FailureCategory, Int>()
         var attempt = 0
         while (true) {
-            context.checkWindow(clock, endpoint)
+            checkWindow(context, endpoint, page, attempt)
+            gate.await()
+            // 게이트 대기 뒤에도 창이 닫혔을 수 있으니 실제 요청 직전에 다시 확인한다
+            checkWindow(context, endpoint, page, attempt)
             attempt++
             try {
                 val response = call(context, endpoint, url, params)
@@ -156,7 +160,7 @@ class AlpacaClient(
                     throw StageFailure("$endpoint p$page", attempt, e)
                 }
                 val wait = if (category == FailureCategory.RATE_LIMIT) untilReset(e) else backoff(retry)
-                context.checkWindow(clock, endpoint, Duration.ofMillis(wait))
+                checkWindow(context, endpoint, page, attempt, Duration.ofMillis(wait))
                 context.noteRetry()
                 meterRegistry.counter("option.alpaca.retry", "endpoint", endpoint, "category", category.name).increment()
                 logger.warn(
@@ -165,6 +169,15 @@ class AlpacaClient(
                 )
                 Thread.sleep(wait)
             }
+        }
+    }
+
+    // 창 검사 실패 시 이미 여러 번 HTTP를 시도했다면 누적 시도 수와 페이지 단계를 보존한다
+    private fun checkWindow(context: RunContext, endpoint: String, page: Int, attempts: Int, wait: Duration = Duration.ZERO) {
+        try {
+            context.checkWindow(clock, endpoint, wait)
+        } catch (e: BusinessException) {
+            throw if (attempts > 1) StageFailure("$endpoint p$page", attempts, e) else e
         }
     }
 
@@ -209,9 +222,6 @@ class AlpacaClient(
     }
 
     private fun call(context: RunContext, endpoint: String, url: String, params: Map<String, String>): RawResponse {
-        gate.await()
-        // 게이트 대기 뒤에도 창이 닫혔을 수 있으니 실제 요청 직전에 다시 확인한다
-        context.checkWindow(clock, endpoint)
         val builder = UriComponentsBuilder.fromUriString(url)
         for ((key, value) in params) {
             builder.queryParam(key, URLEncoder.encode(value, StandardCharsets.UTF_8))

@@ -212,6 +212,52 @@ class AlpacaClientTest {
     }
 
     @Test
+    fun `503 두 번 뒤 429 대기가 남은 창보다 길면 누적 시도 수와 페이지 단계를 보존한다`() {
+        val now = java.time.Instant.parse("2026-11-03T14:29:55Z")
+        val client = client(rateLimitWait = Duration.ofSeconds(10), clock = Clock.fixed(now, java.time.ZoneOffset.UTC))
+        val context = context().apply { deadline = now.plusSeconds(5) }
+        api.once(path, Reply(503))
+        api.once(path, Reply(503))
+        api.once(path, Reply(429))
+
+        assertThatThrownBy { client.getData(context, "t", path, emptyMap(), page = 1) }
+            .isInstanceOfSatisfying(StageFailure::class.java) {
+                assertThat(it.stage).isEqualTo("t p1")
+                assertThat(it.attempts).isEqualTo(3)
+                assertThat(FailureCategory.of(it)).isEqualTo(FailureCategory.RETRY_WOULD_EXCEED_WINDOW)
+            }
+        assertThat(api.calls(path)).isEqualTo(3)
+    }
+
+    @Test
+    fun `재시도 반복 시작이나 게이트 대기 뒤 창이 닫히면 실제 HTTP 시도 수와 단계를 보존한다`() {
+        val start = java.time.Instant.parse("2026-11-03T14:29:50Z")
+        val deadline = start.plusSeconds(10)
+        // 반복 1(창2회+대기창1회=3), 반복 2(창2회+대기창1회=6) 이후 7번째(반복 시작)와 8번째(게이트 뒤)에서 각각 마감시킨다
+        for (closeAtCheck in listOf(7, 8)) {
+            api.reset()
+            api.once(path, Reply(503))
+            api.once(path, Reply(503))
+            api.on(path, Reply(body = "{}"))
+            var checks = 0
+            val steppingClock = object : Clock() {
+                override fun getZone() = java.time.ZoneOffset.UTC
+                override fun withZone(zone: java.time.ZoneId) = this
+                override fun instant() = if (++checks >= closeAtCheck) deadline else start
+            }
+            val context = context().apply { this.deadline = deadline }
+
+            assertThatThrownBy { client(clock = steppingClock).getData(context, "t", path, emptyMap(), page = 2) }
+                .isInstanceOfSatisfying(StageFailure::class.java) {
+                    assertThat(it.stage).isEqualTo("t p2")
+                    assertThat(it.attempts).isEqualTo(2)
+                    assertThat(FailureCategory.of(it)).isEqualTo(FailureCategory.WINDOW_CLOSED)
+                }
+            assertThat(api.calls(path)).isEqualTo(2)
+        }
+    }
+
+    @Test
     fun `창이 이미 닫혔으면 요청하지 않는다`() {
         val context = context().apply { deadline = java.time.Instant.now().minusSeconds(1) }
 

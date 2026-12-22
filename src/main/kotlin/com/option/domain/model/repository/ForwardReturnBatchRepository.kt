@@ -31,15 +31,33 @@ class ForwardReturnBatchRepository(
         }
     }
 
-    // 다시 쌓기 시작할 날. 가장 이른 r20 빈 칸, 빈 칸이 없으면 마지막 기준일 다음 날, 행이 없으면 null
+    // 다시 쌓기 시작할 날. 행이 없거나 기준일 이전 일봉이 수익률에 빠져 있으면 null(전 기간 재계산)을 돌려준다
     fun findRebuildFrom(symbol: String): LocalDate? =
         jdbcTemplate.queryForList(
             """
-            select case when count(*) = 0 then null
-                        else coalesce(min(base_session) filter (where r20 is null), max(base_session) + 1) end
-            from forward_return where symbol = ?
+            with fr as (
+                select count(*) as cnt,
+                       coalesce(min(base_session) filter (where r20 is null), max(base_session) + 1) as from_date
+                from forward_return
+                where symbol = ?
+            )
+            select case
+                when fr.cnt = 0 then null
+                when exists (
+                    select 1 from stock_daily sd
+                    where sd.symbol = ?
+                      and sd.session_date < fr.from_date
+                      and not exists (
+                          select 1 from forward_return existing
+                          where existing.symbol = sd.symbol and existing.base_session = sd.session_date
+                      )
+                ) then null
+                else fr.from_date
+            end
+            from fr
             """,
             java.sql.Date::class.java,
+            symbol,
             symbol,
         ).firstOrNull()?.toLocalDate()
 
