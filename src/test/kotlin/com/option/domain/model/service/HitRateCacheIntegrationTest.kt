@@ -3,6 +3,8 @@ package com.option.domain.model.service
 import com.option.domain.market.entity.Instrument
 import com.option.domain.market.repository.InstrumentRepository
 import com.option.domain.market.vo.SymbolGroup
+import com.option.domain.model.calculator.HitRateSample
+import com.option.domain.model.dto.response.HitRateResponse
 import com.option.domain.model.entity.ForwardReturn
 import com.option.domain.model.entity.Publication
 import com.option.domain.model.repository.ForwardReturnBatchRepository
@@ -10,6 +12,8 @@ import com.option.domain.model.repository.HitRateQueryRepository
 import com.option.domain.model.repository.PublicationRepository
 import com.option.domain.model.vo.HitRateMode
 import com.option.domain.model.vo.PublicationStatus
+import com.option.global.apiPayLoad.error.ModelErrorCode
+import com.option.global.apiPayLoad.exception.BusinessException
 import com.option.support.IntegrationTest
 import com.zaxxer.hikari.HikariDataSource
 import org.assertj.core.api.Assertions.assertThat
@@ -18,13 +22,18 @@ import org.junit.jupiter.api.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.doCallRealMethod
+import org.mockito.kotlin.never
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.test.context.TestPropertySource
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
+import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.get
 import org.springframework.transaction.support.TransactionSynchronizationManager
+import java.sql.Connection
 import java.time.Instant
 import java.time.LocalDate
 import java.util.concurrent.CompletableFuture
@@ -33,11 +42,14 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.sql.DataSource
 
+@TestPropertySource(properties = ["hit-rate.permit-wait=200ms", "hit-rate.calculation-timeout=5s", "hit-rate.connection-wait=1s"])
 class HitRateCacheIntegrationTest : IntegrationTest() {
     @Autowired lateinit var jdbc: JdbcTemplate
     @Autowired lateinit var dataSource: DataSource
+    @Autowired lateinit var mockMvc: MockMvc
     @Autowired lateinit var hitRateService: HitRateService
     @Autowired lateinit var instruments: InstrumentRepository
     @Autowired lateinit var publications: PublicationRepository
@@ -95,6 +107,21 @@ class HitRateCacheIntegrationTest : IntegrationTest() {
         }
     }
 
+    private fun assertNoLeftoverQuery() {
+        val busy = jdbc.queryForObject(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state <> 'idle' AND backend_type = 'client backend'",
+            Int::class.java,
+        )
+        assertThat(busy).isZero()
+    }
+
+    private fun expectError(status: Int, code: String, horizon: Int = 5) {
+        mockMvc.get("/api/hit-rates?horizon=$horizon").andExpect {
+            status { isEqualTo(status) }
+            jsonPath("$.error.code") { value(code) }
+        }
+    }
+
     @Test
     fun `캐시가 있으면 무거운 조회 없이 SPY 현재값만 커넥션 하나로 읽는다`() {
         val pool = dataSource as HikariDataSource
@@ -126,6 +153,30 @@ class HitRateCacheIntegrationTest : IntegrationTest() {
 
         val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
         requests.forEach { assertThat(it.second.get(limit - System.nanoTime(), TimeUnit.NANOSECONDS).all).isEqualTo(6) }
+    }
+
+    @Test
+    fun `커넥션을 늦게 얻으면 계산하지 않고 M005`() {
+        val pool = dataSource as HikariDataSource
+        val held = mutableListOf<Connection>()
+        val request: FutureTask<HitRateResponse>
+        try {
+            repeat(pool.maximumPoolSize) { held += pool.connection }
+            request = start { get() }.second
+            val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (pool.hikariPoolMXBean.threadsAwaitingConnection != 1) {
+                check(System.nanoTime() < limit) { "커넥션을 기다리는 요청이 없다" }
+                Thread.onSpinWait()
+            }
+            Thread.sleep(1_100)
+        } finally {
+            held.forEach { it.close() }
+        }
+
+        val error = errorOf(request)
+        assertThat(error).isInstanceOf(BusinessException::class.java)
+        assertThat((error as BusinessException).errorCode).isEqualTo(ModelErrorCode.CALCULATION_BUSY)
+        verify(repository, never()).findLastScoredSession()
     }
 
     @Test
@@ -181,6 +232,73 @@ class HitRateCacheIntegrationTest : IntegrationTest() {
         } finally {
             release.countDown()
         }
+    }
+
+    @Test
+    fun `동시 계산 자리가 없으면 다른 조건은 503 M005`() {
+        val entered = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        doAnswer {
+            entered.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            it.callRealMethod()
+        }.whenever(repository).findCards(any())
+
+        val holders = listOf(1, 5).map { horizon -> start { get(horizon) } }
+        try {
+            assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue
+
+            expectError(503, "M005", horizon = 20)
+
+            release.countDown()
+            holders.forEach { assertThat(it.second.get(10, TimeUnit.SECONDS).all).isEqualTo(6) }
+            assertThat(get(20).all).isEqualTo(6)
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
+    fun `쿼리 하나가 제한을 넘기면 끊고 504 M006이고 다음 요청은 성공한다`() {
+        dataSource.connection.use { blocker ->
+            blocker.autoCommit = false
+            try {
+                blocker.createStatement().use { it.execute("LOCK TABLE forward_return IN ACCESS EXCLUSIVE MODE") }
+                expectError(504, "M006")
+                // 잠금을 쥔 채로 봐야 끊기지 않은 쿼리가 남아 있으면 잡힌다
+                val waiting = jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'", Int::class.java)
+                assertThat(waiting).isZero()
+            } finally {
+                blocker.rollback()
+                blocker.autoCommit = true
+            }
+        }
+        assertNoLeftoverQuery()
+        assertThat(get().all).isEqualTo(6)
+    }
+
+    @Test
+    fun `행을 받는 중에 제한을 넘기면 끝까지 돌지 않고 504 M006`() {
+        val delivered = AtomicInteger()
+        // 첫 행에서 제한 시간을 넘긴다. 실제 조회는 그대로 돌고 행마다 받는 쪽만 늦춘다
+        doAnswer { invocation ->
+            val action = invocation.getArgument<(HitRateSample) -> Unit>(1)
+            val slow: (HitRateSample) -> Unit = {
+                if (delivered.incrementAndGet() == 1) Thread.sleep(5_100)
+                action(it)
+            }
+            // 스파이를 다시 부르면 이 가짜 응답으로 돌아오니 같은 jdbc를 쓰는 진짜 객체로 읽는다
+            HitRateQueryRepository(jdbc).forEachSample(invocation.getArgument(0), slow)
+        }.whenever(repository).forEachSample(any(), any())
+
+        expectError(504, "M006")
+        // 다음 거래일로 넘어가는 셋째 행에서 멈추고 카드 조회까지 가지 않는다
+        assertThat(delivered.get()).isEqualTo(3)
+        verify(repository, never()).findCards(any())
+        assertNoLeftoverQuery()
+
+        doCallRealMethod().whenever(repository).forEachSample(any(), any())
+        assertThat(get().all).isEqualTo(6)
     }
 
     @Test
