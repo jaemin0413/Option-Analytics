@@ -345,6 +345,61 @@ class PipelineIntegrationTest : IntegrationTest() {
         }
     }
 
+    @Test
+    fun `두 API의 계약 집합이 달라도 겹치는 계약만 합쳐지고 나머지는 있는 값만 남는다`() {
+        // 스냅샷은 C100과 P100, 계약은 C100과 C105. 서로 억지로 연결하지 않는다
+        stubSnapshots()
+        assertThat(runSnapshotJob().symbolsFailed).isZero()
+        fakeAlpaca.on("/v2/options/contracts") { query ->
+            val underlying = query.substringAfter("underlying_symbols=").substringBefore('&')
+            fun call(strike: String) =
+                """{"symbol":"${underlying}261106C00${strike}000","expiration_date":"2026-11-06","strike_price":"${strike}","type":"call","open_interest":1000,"open_interest_date":"${session.minusDays(1)}"}"""
+            Reply(body = """{"option_contracts":[${call("100")},${call("105")}],"next_page_token":null}""")
+        }
+        assertThat(runContractJob().symbolsFailed).isZero()
+
+        val rows = optionDaily.findByUnderlyingAndSessionDateAndFeed("AAA", session, Feeds.INDICATIVE).associateBy { it.contractSymbol }
+        assertThat(rows).hasSize(3)
+        rows.getValue("AAA261106C00100000").let {
+            assertThat(it.bid).isEqualTo(2.0)
+            assertThat(it.openInterest).isEqualTo(1000)
+        }
+        rows.getValue("AAA261106P00100000").let {
+            assertThat(it.bid).isEqualTo(2.0)
+            assertThat(it.openInterest).isNull()
+        }
+        rows.getValue("AAA261106C00105000").let {
+            assertThat(it.bid).isNull()
+            assertThat(it.priceAsOf).isNull()
+            assertThat(it.openInterest).isEqualTo(1000)
+        }
+    }
+
+    @Test
+    fun `옵션 저장 중 한 종목이 실패하면 그 종목의 원본 기록과 옵션 행만 롤백된다`() {
+        stubSnapshots()
+        jdbc.execute(
+            """
+            create or replace function fail_aaa_option() returns trigger as ${'$'}${'$'}
+            begin if new.underlying = 'AAA' then raise exception 'boom'; end if; return new; end
+            ${'$'}${'$'} language plpgsql;
+            create trigger fail_aaa_option before insert on option_daily
+                for each row execute function fail_aaa_option();
+            """,
+        )
+        try {
+            val context = runSnapshotJob()
+
+            assertThat(context.symbolsFailed).isEqualTo(1)
+            assertThat(context.symbolsOk).isEqualTo(1)
+            assertThat(optionDaily.findAll()).hasSize(2).allSatisfy { assertThat(it.underlying).isEqualTo("BBB") }
+            // raw_file 행은 같은 트랜잭션이라 AAA 것이 남지 않는다. 디스크 파일은 남을 수 있다
+            assertThat(rawFiles.findAll().map { it.symbol }).containsExactly("BBB")
+        } finally {
+            jdbc.execute("drop trigger if exists fail_aaa_option on option_daily; drop function if exists fail_aaa_option()")
+        }
+    }
+
     private fun recoveredSnapshots(): Double =
         meterRegistry.find("option.empty.recovered").tag("job", "snapshot").counter()?.count() ?: 0.0
 
