@@ -13,16 +13,18 @@ class AsyncConfig {
         val executor = ThreadPoolTaskExecutor()
         executor.corePoolSize = 1
         executor.maxPoolSize = 1
+        executor.queueCapacity = 0
         executor.setThreadNamePrefix("background-")
         return executor
     }
 
-    // 수동 실행용
+    // 수동 요청을 대기시키면 실행 창이 지나도록 예약 실행을 막을 수 있어 포화 시 즉시 거절한다
     @Bean
     fun manualExecutor(): ThreadPoolTaskExecutor {
         val executor = ThreadPoolTaskExecutor()
         executor.corePoolSize = 2
         executor.maxPoolSize = 2
+        executor.queueCapacity = 0
         executor.setThreadNamePrefix("manual-")
         return executor
     }

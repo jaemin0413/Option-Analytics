@@ -42,6 +42,7 @@ abstract class IntegrationTest {
             registry.add("alpaca.secret-key") { "test-secret" }
             registry.add("alpaca.min-call-interval") { "0ms" }
             registry.add("alpaca.rate-limit-wait") { "0ms" }
+            registry.add("alpaca.retry-backoff") { "0ms" }
             registry.add("alpaca.data-url") { fakeAlpaca.url }
             registry.add("alpaca.trading-url") { fakeAlpaca.url }
             registry.add("finnhub.base-url") { fakeAlpaca.url }

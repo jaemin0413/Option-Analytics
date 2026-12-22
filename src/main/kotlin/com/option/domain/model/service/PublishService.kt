@@ -20,6 +20,7 @@ import com.option.domain.market.vo.Feeds
 import com.option.domain.market.vo.MacroSeries
 import com.option.domain.market.vo.SymbolGroup
 import com.option.domain.model.calculator.AtmIv
+import com.option.domain.model.calculator.Breadth
 import com.option.domain.model.calculator.ExpectedMoveCalculator
 import com.option.domain.model.calculator.ExpiryPicker
 import com.option.domain.model.calculator.GexCalculator
@@ -100,14 +101,19 @@ class PublishService(
         context.symbolsTotal = symbols.size
         // 점수 일정 창의 끝이 주 목표일과 같거나 늦어서 예상 범위 일정까지 한 번에 읽는다
         val events = eventCalendarRepository.findByEventDateBetweenOrderByEventDate(base.plusDays(1), window.last())
-        val breadth = taSeriesService.breadth(base, calendar)
+        // 시장 입력과 직전 발표 조회는 부가 작업이다. 실패하면 부가 실패로 세고 빈 입력으로 계산한다
+        var breadth = Breadth(null, 0, 0)
+        var fearGreed: Double? = null
+        var prior: PriorPublication? = null
+        jobRunner.auxiliary(context, "MARKET_BREADTH") { breadth = taSeriesService.breadth(base, calendar) }
+        jobRunner.auxiliary(context, "MARKET_FEAR_GREED") { fearGreed = taSeriesService.fearGreed(base) }
+        jobRunner.auxiliary(context, "PRIOR_PUBLICATION") { prior = priorPublication(base, symbols) }
         // 폭 카드가 발표 뒤에 다시 세지 않도록 센 수를 발표에 남긴다
         if (breadth.percentAboveSma50 != null) {
             publication.breadthAbove = breadth.above
             publication.breadthCounted = breadth.counted
         }
-        val market = MarketInputs(taSeriesService.fearGreed(base), breadth.percentAboveSma50)
-        val prior = priorPublication(base, symbols)
+        val market = MarketInputs(fearGreed, breadth.percentAboveSma50)
         symbols.forEach { symbol ->
             jobRunner.isolated(context, symbol) {
                 val input = SymbolInput(symbol, publicationId, base, target, weekTarget, calendar)
@@ -118,12 +124,22 @@ class PublishService(
                     if (result.score != null) taScoreBatchRepository.insertAll(listOf(result.score))
                 }
                 context.rowsWritten++
+                // 계산 입력 부족은 실패가 아니라 따로 센다. 이전 OI 사용은 당일 OI 성공이 아니다
+                if (result.metric.baseClose == null) context.count("compute.no_stock_bar")
+                if (result.priorOi) context.count("compute.prior_oi")
+                if (result.score == null) context.count("compute.no_ta")
             }
         }
 
-        jobRunner.isolated(context, "RISK") {
+        // 위험도는 부가 작업이라 실패해도 종목 계산의 성패를 바꾸지 않는다
+        jobRunner.auxiliary(context, "RISK") {
             val risk = buildRisk(publicationId, base)
             jobRunner.inTransaction(context) { marketRiskRepository.save(risk) }
+        }
+        // 종목이 하나도 성공하지 못했으면 COMPUTING으로 두어 발표 대상이 되지 않게 한다. 예외로 덮지 않아 종목별 오류와 FAILED 판정이 그대로 남는다
+        if (symbols.isNotEmpty() && context.symbolsOk == 0) {
+            logger.warn("session={} 성공한 종목이 없어 COMPUTED로 올리지 않음 failed={}", base, context.symbolsFailed)
+            return
         }
         publication.status = PublicationStatus.COMPUTED
         publicationRepository.save(publication)
@@ -185,7 +201,7 @@ class PublishService(
 
     private data class Walls(val publicationId: Long, val put: Double, val call: Double)
 
-    private data class SymbolResult(val metric: TickerDailyMetric, val score: TaScore?)
+    private data class SymbolResult(val metric: TickerDailyMetric, val score: TaScore?, val priorOi: Boolean = false)
 
     // 종목 하나의 옵션 지표와 기술적 분석 점수. 기준일 봉이 없으면 빈 지표만 남기고 점수는 만들지 않는다
     private fun computeSymbol(
@@ -204,8 +220,10 @@ class PublishService(
 
         val dbRows = optionDailyRepository.findByUnderlyingAndSessionDateAndFeed(symbol, base, Feeds.INDICATIVE)
             .filter { OccSymbol.parse(it.contractSymbol)?.isStandardFor(symbol) == true }
-        val fallbackOi = if (dbRows.none { it.openInterest != null }) {
-            previousOi(symbol, base)
+        // 현재 계약이 있고 OI가 하나도 없을 때만, 현재 계약과 일치하는 이전 OI만 쓴다
+        val fallbackOi = if (dbRows.isNotEmpty() && dbRows.none { it.openInterest != null }) {
+            val current = dbRows.map { it.contractSymbol }.toSet()
+            previousOi(symbol, base).filterKeys { it in current }
         } else {
             emptyMap()
         }
@@ -216,7 +234,7 @@ class PublishService(
 
         val metric = buildMetric(input, stock.closeRaw, rows, oiAsOf, events.map { it.eventDate })
         val score = buildScore(input, stock, metric, events, window, market, prior)
-        return SymbolResult(metric, score)
+        return SymbolResult(metric, score, fallbackOi.isNotEmpty())
     }
 
     private fun toOptionRow(

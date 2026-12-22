@@ -77,6 +77,9 @@ cnn:
 finnhub:
   api-key: ${FINNHUB_API_KEY:}
 
+slack:
+  job-webhook-url: ${SLACK_JOB_WEBHOOK_URL:}
+
 storage:
   raw-dir: ${OPTION_RAW_DIR:./data/raw}
   # 디스크 용량 확보용
