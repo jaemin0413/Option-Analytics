@@ -1,0 +1,187 @@
+package com.option.domain.trading.engine
+
+import com.option.domain.model.calculator.ta.Grade
+import com.option.domain.trading.repository.FillJdbcRepository
+import com.option.domain.trading.repository.FillableOrder
+import com.option.domain.trading.repository.LedgerEntry
+import com.option.domain.trading.repository.PositionKey
+import com.option.domain.trading.vo.LedgerEventType
+import com.option.domain.trading.vo.OrderSide
+import com.option.domain.trading.vo.SignalType
+import com.option.global.properties.TradingProperties
+import io.micrometer.core.instrument.MeterRegistry
+import org.slf4j.LoggerFactory
+import org.springframework.dao.DataAccessResourceFailureException
+import org.springframework.dao.InvalidDataAccessResourceUsageException
+import org.springframework.stereotype.Component
+import org.springframework.transaction.CannotCreateTransactionException
+import org.springframework.transaction.PlatformTransactionManager
+import org.springframework.transaction.TransactionDefinition
+import org.springframework.transaction.support.TransactionTemplate
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.sql.SQLException
+import java.time.Clock
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+import java.util.TreeMap
+import java.util.function.Supplier
+
+data class EngineResult(
+    var filled: Int = 0,
+    var rejected: Int = 0,
+    var expired: Int = 0,
+    var splitGuardSkipped: Int = 0,
+    val failedAccountIds: MutableList<Long> = mutableListOf(),
+)
+
+// 계좌 하나가 트랜잭션 하나다
+// shortcut: 계좌를 하나씩 순회한다. 부하 테스트에서 병목을 확인하면 청크·SKIP LOCKED 2차 패스·반분 격리를 넣는다
+// shortcut: fill·expireOrders를 부르는 스케줄러가 아직 없다. 1분봉 수집을 붙일 때 함께 연결한다
+@Component
+class FillEngine(
+    private val repository: FillJdbcRepository,
+    private val properties: TradingProperties,
+    private val clock: Clock,
+    transactionManager: PlatformTransactionManager,
+    meterRegistry: MeterRegistry,
+) {
+    private val logger = LoggerFactory.getLogger(FillEngine::class.java)
+    private val accountTransaction = TransactionTemplate(transactionManager).apply {
+        propagationBehavior = TransactionDefinition.PROPAGATION_REQUIRES_NEW
+    }
+    private val accountTimer = meterRegistry.timer("trading.fill.account.duration")
+    private val filledCounter = meterRegistry.counter("trading.fill.orders.filled")
+
+    // accountHook은 쓰기 뒤 커밋 전에 불린다. 테스트에서 불량 계좌를 주입하는 자리
+    fun fill(watermark: Instant, accountHook: (Long) -> Unit = {}): EngineResult {
+        val result = forEachAccount(watermark) { accountId -> fillAccount(accountId, watermark).also { accountHook(accountId) } }
+        if (result.splitGuardSkipped > 0) logger.warn("주식분할 의심으로 체결 보류 {}건", result.splitGuardSkipped)
+        return result
+    }
+
+    // cutoff는 마지막 정규장 봉 시각(보통 15:59 ET)이다. 마감 시각을 넘기면 다음 거래일 주문까지 만료된다
+    fun expireOrders(cutoff: Instant): EngineResult =
+        forEachAccount(cutoff) { accountId -> expireAccount(accountId, cutoff) }
+
+    private fun forEachAccount(cutoff: Instant, work: (Long) -> EngineResult): EngineResult {
+        val total = EngineResult()
+        for (accountId in repository.candidateAccounts(cutoff)) {
+            try {
+                total += inAccountTransaction(accountId, work)
+            } catch (e: RuntimeException) {
+                if (isInfrastructureFailure(e)) throw e
+                total.failedAccountIds += accountId
+                logger.error("계좌 {} 처리 실패", accountId, e)
+            }
+        }
+        return total
+    }
+
+    // 커밋에 성공한 계좌만 결과가 돌아온다
+    private fun inAccountTransaction(accountId: Long, work: (Long) -> EngineResult): EngineResult {
+        val result = accountTimer.record(
+            Supplier {
+                accountTransaction.execute { if (repository.lockAccount(accountId)) work(accountId) else EngineResult() }!!
+            },
+        )!!
+        filledCounter.increment(result.filled.toDouble())
+        return result
+    }
+
+    private operator fun EngineResult.plusAssign(other: EngineResult) {
+        filled += other.filled
+        rejected += other.rejected
+        expired += other.expired
+        splitGuardSkipped += other.splitGuardSkipped
+    }
+
+    // 인프라 장애는 다음 계좌도 실패하므로 바로 던진다. 잠금 충돌 같은 나머지는 그 계좌만 실패로 남긴다
+    private fun isInfrastructureFailure(e: RuntimeException): Boolean {
+        val causes = generateSequence<Throwable>(e) { it.cause }.toList()
+        val states = causes.filterIsInstance<SQLException>().mapNotNull { it.sqlState }
+        return causes.any {
+            // BadSqlGrammarException은 InvalidDataAccessResourceUsageException의 하위 타입이다
+            it is DataAccessResourceFailureException || it is InvalidDataAccessResourceUsageException ||
+                it is CannotCreateTransactionException
+        } || states.any { state -> FATAL_SQL_STATE_PREFIXES.any(state::startsWith) }
+    }
+
+    private fun fillAccount(accountId: Long, watermark: Instant): EngineResult {
+        val orders = repository.fillableOrders(accountId, watermark)
+        val sellSymbols = orders.filter { it.side == OrderSide.SELL }.map { it.symbol }.distinct()
+        val plan = SettlementPlan(if (sellSymbols.isEmpty()) emptyList() else repository.openLots(accountId, sellSymbols))
+
+        for (order in orders) {
+            // shortcut: 보류한 주문은 분봉이 있어 만료도 안 되고 OPEN으로 남는다. 운영 전에 해제 방법이 필요하다
+            // shortcut: 분할 판정은 당일뿐이라 다음 거래일 주문은 그대로 체결된다. 스케줄러 연결 전에 종목 정지 상태가 필요하다
+            when {
+                isSplitSuspected(order) -> plan.holdSplitSuspect()
+                order.side == OrderSide.BUY -> settleBuy(order, plan)
+                else -> settleSell(order, plan)
+            }
+        }
+
+        plan.save(repository, now())
+        return plan.toResult()
+    }
+
+    private fun settleBuy(order: FillableOrder, plan: SettlementPlan) {
+        val quantity = calcBuyQuantity(order.amountCents!!, order.openPrice)
+        val cents = calcBuyCents(quantity, order.openPrice)
+        if (cents == 0L) {
+            plan.rejectZeroFill(order)
+        } else {
+            plan.fillBuy(order, quantity, cents, toSignal(order.side, order.grade))
+        }
+    }
+
+    private fun settleSell(order: FillableOrder, plan: SettlementPlan) {
+        val quantity = order.quantity!!
+        val cents = calcSellCents(quantity, order.openPrice)
+        plan.fillSell(order, quantity, cents, toSignal(order.side, order.grade))
+    }
+
+    private fun calcBuyQuantity(amountCents: Long, price: BigDecimal): BigDecimal =
+        BigDecimal.valueOf(amountCents, 2).divide(price, 6, RoundingMode.DOWN)
+
+    private fun calcBuyCents(quantity: BigDecimal, price: BigDecimal): Long =
+        quantity.multiply(price).movePointRight(2).setScale(0, RoundingMode.HALF_UP).longValueExact()
+
+    private fun calcSellCents(quantity: BigDecimal, price: BigDecimal): Long =
+        quantity.multiply(price).movePointRight(2).setScale(0, RoundingMode.DOWN).longValueExact()
+
+    // 당일 첫 봉이 전일 종가에서 기준 비율 이상 벌어지면 분할로 의심한다
+    private fun isSplitSuspected(order: FillableOrder): Boolean {
+        val previous = order.previousClose?.let { BigDecimal.valueOf(it) } ?: return false
+        if (previous.signum() <= 0) return false
+        return (order.dayOpen - previous).abs() >= previous.multiply(BigDecimal.valueOf(properties.fill.splitGuardRatio))
+    }
+
+    private fun toSignal(side: OrderSide, grade: String?): SignalType {
+        val up = when (grade?.let(Grade::valueOf)) {
+            Grade.STRONG_UP, Grade.UP -> true
+            Grade.STRONG_DOWN, Grade.DOWN -> false
+            else -> return SignalType.NEUTRAL
+        }
+        return if (up == (side == OrderSide.BUY)) SignalType.FOLLOW else SignalType.CONTRARIAN
+    }
+
+    private fun expireAccount(accountId: Long, cutoff: Instant): EngineResult {
+        val expired = repository.expire(accountId, cutoff, now())
+        val sells = TreeMap<PositionKey, BigDecimal>()
+        expired.filter { it.side == OrderSide.SELL }.forEach { sells.merge(PositionKey(it.accountId, it.symbol), it.quantity!!, BigDecimal::add) }
+        repository.releasePositions(sells)
+        repository.applyCash(
+            expired.filter { it.side == OrderSide.BUY }
+                .map { LedgerEntry(it.accountId, it.id, LedgerEventType.EXPIRE_RELEASE, it.amountCents!!, -it.amountCents) },
+        )
+        return EngineResult(expired = expired.size)
+    }
+
+    private fun now(): Instant = clock.instant().truncatedTo(ChronoUnit.MICROS)
+
+    private companion object {
+        val FATAL_SQL_STATE_PREFIXES = listOf("08", "42", "53", "57P01", "57P02", "57P03")
+    }
+}
