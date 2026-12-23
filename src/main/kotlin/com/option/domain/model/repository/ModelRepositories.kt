@@ -19,13 +19,13 @@ interface PublicationRepository : JpaRepository<Publication, Long> {
     fun findByStatusOrderBySessionDate(status: PublicationStatus): List<Publication>
 
     // 기준일보다 앞선 마지막 발표. 벽 투표가 이 발표의 벽을 쓴다
-    fun findFirstBySessionDateLessThanAndStatusOrderBySessionDateDesc(session: LocalDate, status: PublicationStatus): Publication?
+    fun findFirstBySessionDateLessThanAndStatusOrderBySessionDateDescPublicationIdDesc(session: LocalDate, status: PublicationStatus): Publication?
 
     @Query(
         """
         select p from Publication p
         where p.status = com.option.domain.model.vo.PublicationStatus.PUBLISHED and p.publishedAt <= :now
-        order by p.sessionDate desc limit 1
+        order by p.sessionDate desc, p.publicationId desc limit 1
         """,
     )
     fun findLatestVisible(now: Instant): Publication?

@@ -2,6 +2,7 @@ package com.option.domain.market.service
 
 import com.option.domain.market.entity.Instrument
 import com.option.domain.market.repository.InstrumentRepository
+import com.option.domain.market.vo.EtfNames
 import com.option.domain.market.vo.SymbolGroup
 import com.option.global.properties.UniverseProperties
 import org.springframework.stereotype.Service
@@ -48,10 +49,19 @@ class UniverseService(
         instrumentRepository.saveAll(existing.values)
     }
 
+    // 기타 ETF는 한글 이름을 붙인다. 이름 없이 저장돼 있던 행도 여기서 채운다
     fun seedEtfs() {
         val universe = universeProperties
-        val existing = instrumentRepository.findAll().map { it.symbol }.toSet()
-        val etfs = (universe.indexEtfs + universe.sectorEtfs + universe.otherEtfs).filter { it !in existing }
-        instrumentRepository.saveAll(etfs.map { Instrument(symbol = it, name = null, symbolGroup = groupOf(it), inSp500 = false, asOfDate = null) })
+        val existing = instrumentRepository.findAll().associateBy { it.symbol }
+        val changed = (universe.indexEtfs + universe.sectorEtfs + universe.otherEtfs).mapNotNull { symbol ->
+            val name = EtfNames.otherEtfName(symbol)
+            val instrument = existing[symbol]
+            when {
+                instrument == null -> Instrument(symbol = symbol, name = name, symbolGroup = groupOf(symbol), inSp500 = false, asOfDate = null)
+                name != null && instrument.name != name -> instrument.apply { this.name = name }
+                else -> null
+            }
+        }
+        instrumentRepository.saveAll(changed)
     }
 }

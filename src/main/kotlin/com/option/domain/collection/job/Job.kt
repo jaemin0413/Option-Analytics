@@ -11,6 +11,7 @@ interface Job {
 
     // 디스크 부족 여부
     val diskRule: DiskRule
+    val manual: Boolean get() = true
 
     fun run(context: RunContext)
 

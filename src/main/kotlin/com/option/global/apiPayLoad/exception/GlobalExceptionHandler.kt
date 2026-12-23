@@ -1,6 +1,7 @@
 package com.option.global.apiPayLoad.exception
 
 import com.option.global.apiPayLoad.error.CommonErrorCode
+import com.option.global.apiPayLoad.error.TradingErrorCode
 import com.option.global.apiPayLoad.response.ApiResponse
 import org.slf4j.LoggerFactory
 import org.springframework.http.ResponseEntity
@@ -10,6 +11,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException
 import org.springframework.web.bind.MissingServletRequestParameterException
 import org.springframework.web.bind.annotation.ExceptionHandler
 import org.springframework.web.bind.annotation.RestControllerAdvice
+import org.springframework.web.context.request.async.AsyncRequestTimeoutException
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException
 
 @RestControllerAdvice
@@ -40,6 +42,14 @@ class GlobalExceptionHandler {
     fun handleBadRequest(e: Exception): ResponseEntity<ApiResponse<Unit>> {
         logger.warn("Bad request: {}", e.message)
         return ResponseEntity.badRequest().body(ApiResponse.error(CommonErrorCode.INVALID_REQUEST))
+    }
+
+    // 비동기 응답은 주문 접수뿐이라 접수 시간 초과로 알린다
+    @ExceptionHandler(AsyncRequestTimeoutException::class)
+    fun handleAsyncTimeout(e: AsyncRequestTimeoutException): ResponseEntity<ApiResponse<Unit>> {
+        logger.warn("Async request timeout: {}", e.message)
+        val code = TradingErrorCode.INTAKE_TIMEOUT
+        return ResponseEntity.status(code.httpStatus).body(ApiResponse.error(code))
     }
 
     @ExceptionHandler(Exception::class)

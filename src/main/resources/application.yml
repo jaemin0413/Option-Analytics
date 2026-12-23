@@ -14,6 +14,13 @@ spring:
     jdbc:
       initialize-schema: always
 
+  # 기존 JPA 테이블은 V0 베이스라인으로 두고 trading 테이블만 마이그레이션한다
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+    baseline-version: 0
+    locations: classpath:db/migration
+
   jpa:
     open-in-view: false
     hibernate:
@@ -36,7 +43,11 @@ spring:
   task:
     scheduling:
       pool:
-        size: 2
+        size: 3
+
+server:
+  compression:
+    enabled: true
 
 management:
   server:
@@ -92,6 +103,26 @@ job:
   backfill-expiration-start: 2024-02-01
   # 백필이 실패하면 이 간격으로 3번까지 이어서 다시 돈다
   backfill-retry-wait: 1m
+
+hit-rate:
+  # 계산 자리를 기다리는 시간과 계산 한 번의 제한. 게이트웨이 60초보다 짧아야 한다
+  permit-wait: 3s
+  # 커넥션을 이보다 늦게 얻으면 계산하지 않는다
+  connection-wait: 5s
+  calculation-timeout: 25s
+
+trading:
+  intake:
+    mode: direct
+    # 접수 트랜잭션 상한. 계좌 잠금을 무한히 기다리지 않는다
+    tx-timeout-seconds: 3
+  fill:
+    split-guard-ratio: 0.40
+  minute-bar:
+    # 무료 구독은 최근 15분 SIP를 못 본다
+    delay-minutes: 16
+    # 거래일 수
+    retention-days: 5
 
 universe:
   only: ${OPTION_UNIVERSE_ONLY:}
