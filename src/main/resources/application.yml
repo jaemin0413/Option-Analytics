@@ -14,6 +14,13 @@ spring:
     jdbc:
       initialize-schema: always
 
+  # 기존 JPA 테이블은 V0 베이스라인으로 두고 trading 테이블만 마이그레이션한다
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+    baseline-version: 0
+    locations: classpath:db/migration
+
   jpa:
     open-in-view: false
     hibernate:
@@ -36,7 +43,7 @@ spring:
   task:
     scheduling:
       pool:
-        size: 2
+        size: 3
 
 management:
   server:
@@ -99,6 +106,19 @@ hit-rate:
   # 커넥션을 이보다 늦게 얻으면 계산하지 않는다
   connection-wait: 5s
   calculation-timeout: 25s
+
+trading:
+  intake:
+    mode: direct
+    # 접수 트랜잭션 상한. 계좌 잠금을 무한히 기다리지 않는다
+    tx-timeout-seconds: 3
+  fill:
+    split-guard-ratio: 0.40
+  minute-bar:
+    # 무료 구독은 최근 15분 SIP를 못 본다
+    delay-minutes: 16
+    # 거래일 수
+    retention-days: 5
 
 universe:
   only: ${OPTION_UNIVERSE_ONLY:}

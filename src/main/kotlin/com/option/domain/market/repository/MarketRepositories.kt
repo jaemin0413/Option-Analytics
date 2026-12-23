@@ -17,6 +17,11 @@ interface InstrumentRepository : JpaRepository<Instrument, Long> {
 
 interface MarketSessionRepository : JpaRepository<MarketSession, LocalDate> {
     fun findFirstByOpenAtAfterOrderBySessionDate(now: java.time.Instant): MarketSession?
+
+    fun findFirstByCloseAtAfterOrderByOpenAt(eligibleFrom: java.time.Instant): MarketSession?
+
+    // 이미 개장한 거래일을 최근 것부터
+    fun findByOpenAtLessThanEqualOrderBySessionDateDesc(now: java.time.Instant, limit: org.springframework.data.domain.Limit): List<MarketSession>
 }
 
 interface MacroDailyRepository : JpaRepository<MacroDaily, Long> {

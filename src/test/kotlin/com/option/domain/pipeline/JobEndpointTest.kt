@@ -17,6 +17,8 @@ class JobEndpointTest : IntegrationTest() {
             "backfill", "backfill-model", "backtest-reset", "bootstrap", "contract", "publish", "seed", "snapshot", "stock",
         )
         assertThatThrownBy { jobEndpoint.run("nope", null) }.isInstanceOf(InvalidEndpointRequestException::class.java)
+        assertThatThrownBy { jobEndpoint.run("minute-bar", "2026-11-01") }
+            .isInstanceOf(InvalidEndpointRequestException::class.java)
         // 일일 작업은 거래일이 아니면 시작하지 않는다.
         assertThatThrownBy { jobEndpoint.run("snapshot", "2026-11-01") }.isInstanceOf(InvalidEndpointRequestException::class.java)
     }
