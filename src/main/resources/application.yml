@@ -14,6 +14,13 @@ spring:
     jdbc:
       initialize-schema: always
 
+  # 기존 JPA 테이블은 V0 베이스라인으로 두고 trading 테이블만 마이그레이션한다
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+    baseline-version: 0
+    locations: classpath:db/migration
+
   jpa:
     open-in-view: false
     hibernate:
