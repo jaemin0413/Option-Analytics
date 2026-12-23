@@ -43,7 +43,7 @@ spring:
   task:
     scheduling:
       pool:
-        size: 2
+        size: 3
 
 management:
   server:
@@ -114,6 +114,11 @@ trading:
     tx-timeout-seconds: 3
   fill:
     split-guard-ratio: 0.40
+  minute-bar:
+    # 무료 구독은 최근 15분 SIP를 못 본다
+    delay-minutes: 16
+    # 거래일 수
+    retention-days: 5
 
 universe:
   only: ${OPTION_UNIVERSE_ONLY:}

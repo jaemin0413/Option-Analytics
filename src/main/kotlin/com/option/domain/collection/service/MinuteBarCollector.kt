@@ -1,0 +1,151 @@
+package com.option.domain.collection.service
+
+import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.option.domain.collection.client.AlpacaClient
+import com.option.domain.market.entity.MarketSession
+import com.option.domain.market.repository.MarketSessionRepository
+import com.option.domain.market.repository.MinuteBarJdbcRepository
+import com.option.domain.market.repository.MinuteBarRow
+import com.option.domain.market.service.TradingCalendarService
+import com.option.domain.market.service.UniverseService
+import com.option.domain.market.util.MarketTime
+import com.option.domain.market.vo.Feeds
+import com.option.global.properties.TradingProperties
+import io.micrometer.core.instrument.MeterRegistry
+import org.slf4j.LoggerFactory
+import org.springframework.stereotype.Service
+import java.time.Clock
+import java.time.Duration
+import java.time.Instant
+import java.time.LocalDate
+import java.time.temporal.ChronoUnit
+import java.util.concurrent.atomic.AtomicReference
+
+data class MinuteBarCollectResult(
+    val watermark: Instant?,
+    val barsInserted: Int,
+    // 마지막 봉까지 실제로 받은 거래일. 아니면 null
+    val closedSession: LocalDate?,
+    // 이 시각까지의 주문은 만료해도 된다
+    val expireCutoff: Instant?,
+)
+
+// 15분 지연 SIP 1분봉 수집
+@Service
+class MinuteBarCollector(
+    private val alpacaClient: AlpacaClient,
+    private val universeService: UniverseService,
+    private val marketSessionRepository: MarketSessionRepository,
+    private val tradingCalendarService: TradingCalendarService,
+    private val minuteBarJdbcRepository: MinuteBarJdbcRepository,
+    private val jobRunner: JobRunner,
+    private val properties: TradingProperties,
+    meterRegistry: MeterRegistry,
+    private val clock: Clock,
+    objectMapper: ObjectMapper,
+) {
+    private val logger = LoggerFactory.getLogger(javaClass)
+
+    // 기본 파싱은 가격을 Double로 읽는다. 본문을 BigDecimal로 다시 읽는다
+    private val decimalReader = objectMapper.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+    // 게이지는 읽는 시점에 계산해야 수집이 멈춘 것이 보인다
+    private val latestBarAt = meterRegistry.gauge("trading.minute_bar.delay.seconds", AtomicReference<Instant?>()) { latest ->
+        latest.get()?.let { Duration.between(it, clock.instant()).seconds.toDouble() } ?: -1.0
+    }!!
+    private val invalidPrices = meterRegistry.counter("trading.minute_bar.invalid_price")
+
+    fun collect(context: RunContext, extraSymbols: Collection<String> = emptyList()): MinuteBarCollectResult {
+        val delayedEnd = clock.instant().truncatedTo(ChronoUnit.MINUTES)
+            .minus(properties.minuteBar.delayMinutes, ChronoUnit.MINUTES)
+        val sessions = marketSessionRepository.findAll().associateBy { it.sessionDate }
+        val target = sessions.values.filter { !it.openAt.isAfter(delayedEnd) }.maxByOrNull { it.openAt }
+            ?: return NOTHING
+        // 정규장 마지막 1분봉은 마감 1분 전이다
+        val lastBarAt = target.closeAt.minusSeconds(60)
+        val end = minOf(delayedEnd, lastBarAt)
+        val maxBarAt = minuteBarJdbcRepository.findMaxBarAt()
+        if (maxBarAt != null) latestBarAt.set(maxBarAt)
+        // 늦게 도착하는 봉이 있어 5분 겹쳐 받는다. 중복은 저장할 때 걸러진다
+        val start = if (maxBarAt == null) target.openAt else maxOf(maxBarAt.minusSeconds(300), retentionFloor(target.sessionDate))
+
+        val symbols = (universeService.symbols() + extraSymbols).distinct()
+        if (symbols.isEmpty()) return NOTHING
+        // 묶음 실패는 그대로 올린다. 일부 종목만 저장하면 워터마크가 빠진 봉을 건너뛴다
+        // shortcut: 전부 메모리에 모은다. 며칠 밀린 따라잡기가 힙을 넘기면 거래일 단위로 나눠 저장한다
+        val bars = symbols.chunked(CHUNK).flatMap { fetch(context, it, start, end, sessions) }
+        val inserted = jobRunner.inTransaction(context) { minuteBarJdbcRepository.insertAll(bars) }
+
+        context.rowsWritten += inserted
+        context.symbolsOk += symbols.size
+        val latest = listOfNotNull(maxBarAt, bars.maxOfOrNull { it.barAt }).maxOrNull()
+        if (latest != null) latestBarAt.set(latest)
+
+        // 요청한 end가 아니라 실제로 받은 봉으로 마감을 판단한다
+        val closed = latest != null && !latest.isBefore(lastBarAt)
+        if (!closed && end == lastBarAt) logger.warn("마감 봉을 아직 받지 못함 session={} latest={}", target.sessionDate, latest)
+        val expireCutoff = if (closed) {
+            lastBarAt
+        } else {
+            sessions.values.filter { it.openAt.isBefore(target.openAt) }.maxByOrNull { it.openAt }?.closeAt?.minusSeconds(60)
+        }
+        return MinuteBarCollectResult(end, inserted, target.sessionDate.takeIf { closed }, expireCutoff)
+    }
+
+    // referenceSession까지 보관 거래일 수만큼 남기고 지운다
+    fun pruneOldBars(context: RunContext, referenceSession: LocalDate): Int {
+        val cutoff = retentionFloor(referenceSession)
+        return jobRunner.inTransaction(context) { minuteBarJdbcRepository.deleteBefore(cutoff) }
+    }
+
+    private fun retentionFloor(session: LocalDate): Instant {
+        val calendar = tradingCalendarService.calendar()
+        val oldest = generateSequence(session, calendar::prev).take(properties.minuteBar.retentionDays).last()
+        return checkNotNull(tradingCalendarService.openAt(oldest)) { "거래일 정보가 없습니다: $oldest" }
+    }
+
+    private fun fetch(
+        context: RunContext,
+        symbols: List<String>,
+        start: Instant,
+        end: Instant,
+        sessions: Map<LocalDate, MarketSession>,
+    ): List<MinuteBarRow> {
+        val bars = mutableListOf<MinuteBarRow>()
+        val params = mapOf(
+            "symbols" to symbols.joinToString(","),
+            "timeframe" to "1Min",
+            "start" to start.toString(),
+            "end" to end.toString(),
+            "feed" to Feeds.SIP,
+            "adjustment" to "raw",
+            "limit" to "10000",
+        )
+        alpacaClient.forEachPage(context, "minute_bars", "/v2/stocks/bars", params) { response, _, _ ->
+            val json = decimalReader.readTree(response.body)
+            check(json.path("bars").isObject) { "minute_bars 응답 형식 오류" }
+            json.path("bars").fields().forEach { (symbol, list) ->
+                for (bar in list) {
+                    val barAt = Instant.parse(bar.path("t").asText())
+                    // 장전·장후·휴장일 봉은 버린다
+                    val session = sessions[barAt.atZone(MarketTime.ET).toLocalDate()] ?: continue
+                    if (barAt.isBefore(session.openAt) || !barAt.isBefore(session.closeAt)) continue
+                    val open = bar.path("o").decimalValue()
+                    val close = bar.path("c").decimalValue()
+                    if (open.signum() <= 0 || close.signum() <= 0) {
+                        logger.warn("가격이 0 이하인 분봉 제외 symbol={} barAt={}", symbol, barAt)
+                        invalidPrices.increment()
+                        continue
+                    }
+                    bars += MinuteBarRow(symbol, barAt, open, close)
+                }
+            }
+        }
+        return bars
+    }
+
+    private companion object {
+        const val CHUNK = 100
+        val NOTHING = MinuteBarCollectResult(null, 0, null, null)
+    }
+}
