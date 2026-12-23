@@ -120,7 +120,7 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
         SELECT o.id, o.account_id, o.symbol, o.side, o.amount_cents, o.quantity,
                bar.bar_at, bar.open_price, opening.day_open, prev.close_raw, pub.publication_id, t.grade, o.accepted_at,
                COALESCE(h.released_at IS NULL AND h.detected_date <= (bar.bar_at AT TIME ZONE 'America/New_York')::date, false) AS halted,
-               COALESCE(h.released_at IS NOT NULL AND h.detected_date >= (bar.bar_at AT TIME ZONE 'America/New_York')::date, false) AS split_cleared
+               COALESCE(h.released_at IS NOT NULL AND $CLEARED_THROUGH >= (bar.bar_at AT TIME ZONE 'America/New_York')::date, false) AS split_cleared
         FROM trade_order o
         CROSS JOIN LATERAL (
             SELECT b.bar_at, b.open_price FROM minute_bar b
@@ -172,7 +172,7 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
         },
     )
 
-    // 보유 종목의 산 날 이후 거래일별 첫 봉. 최근 날짜부터
+    // 보유 종목의 산 날 이후 거래일별 첫 봉. 정지 해제 이후의 미확인 날짜를 오래된 순으로 본다
     // shortcut: 최근 10일만 본다. 수집이 그보다 오래 멈추면 그 앞의 분할은 주문이 있을 때만 잡힌다
     fun heldDayOpens(watermark: Instant): List<HeldDayOpen> = jdbc.query(
         """
@@ -187,7 +187,9 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
         LEFT JOIN LATERAL (
             ${previousClose("held.symbol", "s.session_date")}
         ) prev ON true
-        ORDER BY s.session_date DESC, held.symbol
+        LEFT JOIN trading_symbol_halt h ON h.symbol = held.symbol
+        WHERE h.symbol IS NULL OR (h.released_at IS NOT NULL AND s.session_date > $CLEARED_THROUGH)
+        ORDER BY s.session_date, held.symbol
         """,
         PreparedStatementSetter {
             it.setInstant(1, watermark)
@@ -355,14 +357,14 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
         },
     )
 
-    // 여러 워커가 같은 순서로 넣도록 종목 순. 정지 중인 종목은 그대로 두고, 해제한 종목은 더 뒤 날짜의 감지만 다시 정지한다
+    // 여러 워커가 같은 순서로 넣도록 종목 순. 해제한 종목은 해제일까지의 감지를 다시 정지하지 않는다
     fun recordHalts(halts: List<SymbolHalt>): Int =
         jdbc.batch(
-            "INSERT INTO trading_symbol_halt (symbol, reason, detected_at, detected_date, reference_price, observed_price) " +
+            "INSERT INTO trading_symbol_halt AS h (symbol, reason, detected_at, detected_date, reference_price, observed_price) " +
                 "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (symbol) DO UPDATE SET reason = EXCLUDED.reason, " +
                 "detected_at = EXCLUDED.detected_at, detected_date = EXCLUDED.detected_date, " +
                 "reference_price = EXCLUDED.reference_price, observed_price = EXCLUDED.observed_price, released_at = NULL " +
-                "WHERE trading_symbol_halt.released_at IS NOT NULL AND trading_symbol_halt.detected_date < EXCLUDED.detected_date",
+                "WHERE h.released_at IS NOT NULL AND $CLEARED_THROUGH < EXCLUDED.detected_date",
             halts.sortedBy { it.symbol },
         ) {
             setString(1, it.symbol)
@@ -373,8 +375,13 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
             setBigDecimal(6, it.observedPrice)
         }.sum()
 
-    fun releaseHalt(symbol: String): Boolean =
-        jdbc.update("UPDATE trading_symbol_halt SET released_at = now() WHERE symbol = ? AND released_at IS NULL", symbol) == 1
+    fun releaseHalt(symbol: String, at: Instant = Instant.now()): Boolean = jdbc.update(
+        "UPDATE trading_symbol_halt SET released_at = ? WHERE symbol = ? AND released_at IS NULL",
+        PreparedStatementSetter { statement ->
+            statement.setInstant(1, at)
+            statement.setString(2, symbol)
+        },
+    ) == 1
 
     fun isHalted(symbol: String): Boolean =
         jdbc.queryForList("SELECT 1 FROM trading_symbol_halt WHERE symbol = ? AND released_at IS NULL", symbol).isNotEmpty()
@@ -400,6 +407,8 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
     }
 
     private companion object {
+        const val CLEARED_THROUGH = "GREATEST(h.detected_date, (h.released_at AT TIME ZONE 'America/New_York')::date)"
+
         // 주문의 유효 거래일 마감. 거래일 자료가 없으면 상한이 없다
         const val VALID_UNTIL = "COALESCE((SELECT s.close_at FROM market_session s WHERE s.close_at > o.eligible_from " +
             "ORDER BY s.close_at LIMIT 1), 'infinity'::timestamptz)"

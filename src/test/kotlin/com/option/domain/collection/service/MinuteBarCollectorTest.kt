@@ -81,7 +81,7 @@ class MinuteBarCollectorTest : TradingTestSupport() {
         val result = collector(et("2026-12-21T10:00"), symbols).collect(context)
 
         assertThat(fakeAlpaca.calls(path)).isEqualTo(2)
-        assertThat(result.watermark).isEqualTo(et("2026-12-21T09:44"))
+        assertThat(result.watermark).isEqualTo(et("2026-12-21T09:39"))
         assertThat(result.barsInserted).isEqualTo(2)
         assertThat(context.rowsWritten).isEqualTo(2)
         assertThat(context.symbolsOk).isEqualTo(150)

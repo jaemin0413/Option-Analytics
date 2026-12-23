@@ -47,8 +47,8 @@ class MinuteBarJobIntegrationTest : TradingTestSupport() {
     private val path = "/v2/stocks/bars"
     private val today = LocalDate.of(2026, 12, 21)
 
-    // 2026-12-21 16:16 ET
-    private val afterClose = Instant.parse("2026-12-21T21:16:00Z")
+    // 2026-12-21 16:20 ET. 마지막 봉의 16분 지연과 5분 유예가 끝난 시각
+    private val afterClose = Instant.parse("2026-12-21T21:20:00Z")
 
     @BeforeEach
     fun prepare() {
@@ -71,8 +71,8 @@ class MinuteBarJobIntegrationTest : TradingTestSupport() {
         return MinuteBarJob(collector, engine, symbolCache, jobRunner, fills)
     }
 
-    private fun bars(vararg prices: Pair<Instant, Int>) = Reply(
-        body = """{"bars":{"AAA":[${prices.joinToString(",") { (at, price) -> """{"t":"$at","o":$price,"h":$price,"l":$price,"c":$price,"v":1}""" }}]},""" +
+    private fun bars(vararg prices: Pair<Instant, Int>, symbol: String = "AAA") = Reply(
+        body = """{"bars":{"$symbol":[${prices.joinToString(",") { (at, price) -> """{"t":"$at","o":$price,"h":$price,"l":$price,"c":$price,"v":1}""" }}]},""" +
             """"next_page_token":null}""",
     )
 
@@ -134,16 +134,37 @@ class MinuteBarJobIntegrationTest : TradingTestSupport() {
     }
 
     @Test
-    fun `마감 봉을 받지 못하면 당일 주문을 남기고 봉이 온 실행에서 정리한다`() {
-        fakeAlpaca.once(path, Reply(body = """{"bars":{},"next_page_token":null}"""))
-        run(afterClose)
+    fun `한 종목의 마감 봉만 먼저 와도 다른 종목의 마감 봉을 유예 시간까지 기다린다`() {
+        val lastBar = Instant.parse("2026-12-21T20:59:00Z")
+        fakeAlpaca.once(path, bars(lastBar to 10))
+        run(afterClose.minusSeconds(60))
         assertThat(count("trade_order WHERE status = 'OPEN'")).isEqualTo(2)
 
-        fakeAlpaca.once(path, bars(Instant.parse("2026-12-21T20:59:00Z") to 10))
-        run(afterClose.plusSeconds(60))
+        fakeAlpaca.once(path, bars(lastBar to 7, symbol = "ZZZ"))
+        run(afterClose)
 
         assertThat(jdbc.queryForList("SELECT status FROM trade_order ORDER BY symbol", String::class.java))
-            .containsExactly("FILLED", "EXPIRED")
+            .containsExactly("FILLED", "FILLED")
+        assertThat(jdbc.queryForObject("SELECT fill_price::text FROM trade_order WHERE symbol = 'ZZZ'", String::class.java))
+            .isEqualTo("7.000000")
+        assertReconciled()
+    }
+
+    @Test
+    fun `늦게 도착한 앞 시각 봉으로 체결한다`() {
+        val firstBar = Instant.parse("2026-12-21T14:44:00Z")
+        account(2)
+        val order = buy(2, 1_000, at = firstBar.minusSeconds(60))
+        accept(order)
+        fakeAlpaca.once(path, bars(firstBar.plusSeconds(60) to 10))
+        run(firstBar.plusSeconds(17 * 60))
+        assertThat(row(order)["status"]).isEqualTo("OPEN")
+
+        fakeAlpaca.once(path, bars(firstBar to 7))
+        run(firstBar.plusSeconds(21 * 60))
+
+        assertThat(row(order)["status"]).isEqualTo("FILLED")
+        assertThat(row(order)["fill_price"].toString()).isEqualTo("7.000000")
         assertReconciled()
     }
 
@@ -165,6 +186,35 @@ class MinuteBarJobIntegrationTest : TradingTestSupport() {
         }
 
         assertThat(row(other)["status"]).isEqualTo("FILLED")
+        assertReconciled()
+    }
+
+    @Test
+    fun `계좌 정산이 실패하면 보관 기간이 지난 체결 후보도 삭제하지 않는다`() {
+        account(2)
+        val oldBar = Instant.parse("2026-12-14T15:00:00Z")
+        val order = buy(2, 1_000, at = oldBar.minusSeconds(60))
+        accept(order)
+        bar("AAA", oldBar.minusSeconds(60), "10")
+        bar("OTHER", oldBar, "10")
+        fakeAlpaca.on(path, bars())
+
+        dataSource.connection.use {
+            it.autoCommit = false
+            it.createStatement().execute("SELECT 1 FROM trading_account WHERE account_id = 2 FOR UPDATE")
+            try {
+                assertThat(run(afterClose).status).isEqualTo(RunStatus.PARTIAL)
+                assertThat(row(order)["status"]).isEqualTo("OPEN")
+                assertThat(count("minute_bar WHERE symbol = 'AAA'")).isEqualTo(2)
+                assertThat(count("minute_bar WHERE symbol = 'OTHER'")).isZero()
+            } finally {
+                it.rollback()
+            }
+        }
+
+        run(afterClose)
+        assertThat(row(order)["status"]).isEqualTo("FILLED")
+        assertThat(count("minute_bar")).isZero()
         assertReconciled()
     }
 

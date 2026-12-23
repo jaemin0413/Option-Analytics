@@ -379,6 +379,26 @@ class FillEngineIntegrationTest : TradingTestSupport() {
     }
 
     @Test
+    fun `여러 급변일을 따라잡으면 첫 급변일부터 매도를 보류한다`() {
+        holdAaaFromMonday()
+        val fourth = LocalDate.of(2026, 12, 24)
+        sessions.save(MarketSession(fourth, day(3), day(3).plusSeconds(6 * 3600)))
+        close(21, 100.0)
+        close(22, 50.0)
+        close(23, 50.0)
+        bar("AAA", day(1), "50")
+        bar("AAA", day(2).plusSeconds(60), "50")
+        bar("AAA", day(3), "25")
+        val sold = sell(1, "0.05", at = day(2))
+        accept(sold)
+
+        assertThat(engine.fill(day(3).plusSeconds(600)).splitGuardSkipped).isEqualTo(1)
+        assertThat(haltDates()).containsExactly("2026-12-22")
+        assertThat(row(sold)["status"]).isEqualTo("OPEN")
+        assertReconciled()
+    }
+
+    @Test
     fun `분할 다음 날 처음 산 종목은 정지하지 않는다`() {
         tradingDays()
         account(1)
@@ -404,7 +424,7 @@ class FillEngineIntegrationTest : TradingTestSupport() {
         bar("AAA", day(1).plusSeconds(60), "50")
         assertThat(engine.fill(day(1).plusSeconds(600)).splitGuardSkipped).isEqualTo(1)
 
-        assertThat(fills.releaseHalt("AAA")).isTrue()
+        assertThat(fills.releaseHalt("AAA", day(1).plusSeconds(720))).isTrue()
         assertThat(engine.fill(day(1).plusSeconds(600)).filled).isEqualTo(1)
         assertThat(row(sold)["status"]).isEqualTo("FILLED")
         assertThat(fills.isHalted("AAA")).isFalse()

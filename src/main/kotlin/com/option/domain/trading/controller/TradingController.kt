@@ -90,7 +90,7 @@ class TradingController(
     fun getSignalReport(@UserId userId: Long): ApiResponse<SignalReportResponse> =
         ApiResponse.ok(tradingService.getSignalReport(userId))
 
-    @Operation(summary = "지연 시세", description = "주문 화면용 15분 지연 가격, 등급, 체결 예정 시각")
+    @Operation(summary = "지연 시세", description = "주문 화면용 15분 지연 가격과 등급. 체결 예정 시각은 정규장 기준이며 거래가 없는 분에는 늦어질 수 있습니다.")
     @GetMapping("/quotes/{symbol}")
     fun getQuote(@UserId userId: Long, @PathVariable symbol: String): ApiResponse<QuoteResponse> {
         requireSymbol(symbol)

@@ -28,7 +28,7 @@ import java.util.concurrent.atomic.AtomicReference
 data class MinuteBarCollectResult(
     val watermark: Instant?,
     val barsInserted: Int,
-    // 마지막 봉까지 실제로 받은 거래일. 아니면 null
+    // 마감 뒤 지연 봉 유예까지 지난 거래일. 아니면 null
     val closedSession: LocalDate?,
     // 이 시각까지의 주문은 만료해도 된다
     val expireCutoff: Instant?,
@@ -59,8 +59,10 @@ class MinuteBarCollector(
     private val invalidPrices = meterRegistry.counter("trading.minute_bar.invalid_price")
 
     fun collect(context: RunContext, extraSymbols: Collection<String> = emptyList()): MinuteBarCollectResult {
-        val delayedEnd = clock.instant().truncatedTo(ChronoUnit.MINUTES)
-            .minus(properties.minuteBar.delayMinutes, ChronoUnit.MINUTES)
+        val now = clock.instant().truncatedTo(ChronoUnit.MINUTES)
+        val timing = properties.minuteBar
+        val delayedEnd = now.minus(timing.delayMinutes, ChronoUnit.MINUTES)
+        val settledThrough = now.minus(timing.settlementDelayMinutes, ChronoUnit.MINUTES)
         val sessions = marketSessionRepository.findAll().associateBy { it.sessionDate }
         val target = sessions.values.filter { !it.openAt.isAfter(delayedEnd) }.maxByOrNull { it.openAt }
             ?: return NOTHING
@@ -70,7 +72,8 @@ class MinuteBarCollector(
         val maxBarAt = minuteBarJdbcRepository.findMaxBarAt()
         if (maxBarAt != null) latestBarAt.set(maxBarAt)
         // 늦게 도착하는 봉이 있어 5분 겹쳐 받는다. 중복은 저장할 때 걸러진다
-        val start = if (maxBarAt == null) target.openAt else maxOf(maxBarAt.minusSeconds(300), retentionFloor(target.sessionDate))
+        val start = if (maxBarAt == null) target.openAt else
+            maxOf(maxBarAt.minus(timing.lateArrivalMinutes, ChronoUnit.MINUTES), retentionFloor(target.sessionDate))
 
         val symbols = (universeService.symbols() + extraSymbols).distinct()
         if (symbols.isEmpty()) return NOTHING
@@ -84,15 +87,14 @@ class MinuteBarCollector(
         val latest = listOfNotNull(maxBarAt, bars.maxOfOrNull { it.barAt }).maxOrNull()
         if (latest != null) latestBarAt.set(latest)
 
-        // 요청한 end가 아니라 실제로 받은 봉으로 마감을 판단한다
-        val closed = latest != null && !latest.isBefore(lastBarAt)
-        if (!closed && end == lastBarAt) logger.warn("마감 봉을 아직 받지 못함 session={} latest={}", target.sessionDate, latest)
-        val expireCutoff = if (closed) {
-            lastBarAt
-        } else {
-            sessions.values.filter { it.openAt.isBefore(target.openAt) }.maxByOrNull { it.openAt }?.closeAt?.minusSeconds(60)
-        }
-        return MinuteBarCollectResult(end, inserted, target.sessionDate.takeIf { closed }, expireCutoff)
+        // 요청 범위의 저장에 성공했고, 지연 봉 유예도 지난 시각까지만 정산한다
+        val watermark = minOf(end, settledThrough)
+        val closed = !watermark.isBefore(lastBarAt)
+        val expireCutoff = sessions.values.asSequence()
+            .map { it.closeAt.minusSeconds(60) }
+            .filter { !it.isAfter(watermark) }
+            .maxOrNull()
+        return MinuteBarCollectResult(watermark, inserted, target.sessionDate.takeIf { closed }, expireCutoff)
     }
 
     // referenceSession까지 보관 거래일 수만큼 남기고 지운다

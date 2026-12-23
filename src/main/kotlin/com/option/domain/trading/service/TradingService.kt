@@ -227,7 +227,7 @@ class TradingService(
             publicationId = publicationId,
             halted = fills.isHalted(ticker),
             estimatedFillBarAt = fillBarAt,
-            estimatedConfirmAt = fillBarAt?.plus(properties.minuteBar.delayMinutes, ChronoUnit.MINUTES),
+            estimatedConfirmAt = fillBarAt?.plus(properties.minuteBar.settlementDelayMinutes, ChronoUnit.MINUTES),
         )
     }
 

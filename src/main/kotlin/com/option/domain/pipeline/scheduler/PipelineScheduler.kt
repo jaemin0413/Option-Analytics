@@ -35,16 +35,18 @@ class PipelineScheduler(
 ) {
     private val logger = LoggerFactory.getLogger(javaClass)
 
-    // 지연 시간만큼 늦게 시작하고, 마감 봉을 받아 만료까지 하도록 마감 20분 뒤까지 돈다
-    @Scheduled(cron = "0 * 9-16 * * MON-FRI", zone = "America/New_York")
+    // 마지막 봉을 정산할 수 있게 된 뒤에도 재시도할 시간을 남긴다
+    @Scheduled(cron = "0 * * * * *", zone = "America/New_York")
     fun runMinuteBars() {
-        val session = etSessionToday() ?: return
-        val openAt = tradingCalendarService.openAt(session) ?: return
-        val closeAt = tradingCalendarService.closeAt(session) ?: return
-        // cron이 몇 ms 늦게 깨워도 마지막 분이 빠지지 않는다
         val now = clock.instant().truncatedTo(ChronoUnit.MINUTES)
-        val start = openAt.plus(tradingProperties.minuteBar.delayMinutes, ChronoUnit.MINUTES)
-        if (now.isBefore(start) || now.isAfter(closeAt.plus(20, ChronoUnit.MINUTES))) return
+        val timing = tradingProperties.minuteBar
+        val delayedNow = now.minus(timing.delayMinutes, ChronoUnit.MINUTES)
+        val session = delayedNow.atZone(MarketTime.ET).toLocalDate()
+        val openAt = tradingCalendarService.openAt(session) ?: return
+        if (delayedNow.isBefore(openAt)) return
+        val closeAt = tradingCalendarService.closeAt(session) ?: return
+        val lastSettlement = closeAt.minusSeconds(60).plus(timing.settlementDelayMinutes, ChronoUnit.MINUTES)
+        if (now.isAfter(lastSettlement.plus(5, ChronoUnit.MINUTES))) return
         guarded(minuteBarJob.name) { pipelineService.runNow(minuteBarJob, session) }
     }
 

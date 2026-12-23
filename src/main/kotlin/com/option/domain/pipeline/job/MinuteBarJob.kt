@@ -24,6 +24,7 @@ class MinuteBarJob(
     // 분마다 돌아서 Slack에 알리지 않는다
     override val background = true
     override val diskRule = DiskRule.NONE
+    override val manual = false
 
     private val lastPrunedSession = AtomicReference<LocalDate?>()
 

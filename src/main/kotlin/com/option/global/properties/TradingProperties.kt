@@ -12,5 +12,8 @@ data class TradingProperties(
 
     data class Fill(val splitGuardRatio: Double = 0.40)
 
-    data class MinuteBar(val delayMinutes: Long = 16, val retentionDays: Int = 5)
+    data class MinuteBar(val delayMinutes: Long = 16, val retentionDays: Int = 5) {
+        val lateArrivalMinutes: Long = 5
+        val settlementDelayMinutes: Long get() = delayMinutes + lateArrivalMinutes
+    }
 }

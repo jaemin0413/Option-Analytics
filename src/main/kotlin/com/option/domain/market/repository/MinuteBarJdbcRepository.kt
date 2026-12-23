@@ -65,8 +65,18 @@ class MinuteBarJdbcRepository(private val jdbc: JdbcTemplate) {
         },
     )
 
-    fun deleteBefore(cutoff: Instant): Int =
-        jdbc.update("DELETE FROM minute_bar WHERE bar_at < ?", PreparedStatementSetter { it.setInstant(1, cutoff) })
+    // 미정산 주문이 남아 있으면 체결 후보와 그날의 첫 봉을 함께 보존한다
+    fun deleteBefore(cutoff: Instant): Int = jdbc.update(
+        """
+        WITH pending AS (
+            SELECT symbol, date_trunc('day', MIN(eligible_from), 'America/New_York') AS keep_from
+            FROM trade_order WHERE status = 'OPEN' GROUP BY symbol
+        )
+        DELETE FROM minute_bar b WHERE b.bar_at < ?
+          AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.symbol = b.symbol AND b.bar_at >= p.keep_from)
+        """,
+        PreparedStatementSetter { it.setInstant(1, cutoff) },
+    )
 
     fun findLatestCloses(symbols: Collection<String>): Map<String, LatestMinuteBar> {
         if (symbols.isEmpty()) return emptyMap()

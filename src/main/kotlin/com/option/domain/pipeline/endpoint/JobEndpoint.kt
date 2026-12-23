@@ -22,7 +22,7 @@ class JobEndpoint(
     jobs: List<Job>,
     private val pipelineService: PipelineService,
 ) {
-    private val byName = jobs.associateBy { it.name }
+    private val byName = jobs.filter { it.manual }.associateBy { it.name }
 
     @ReadOperation
     fun list(): Set<String> = byName.keys.toSortedSet()
