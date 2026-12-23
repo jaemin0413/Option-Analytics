@@ -5,7 +5,11 @@ import com.option.domain.trading.dto.CreateAccountRequest
 import com.option.domain.trading.dto.OrderAcceptOutcome.Result
 import com.option.domain.trading.dto.OrderResponse
 import com.option.domain.trading.dto.PlaceOrderRequest
+import com.option.domain.trading.dto.QuoteResponse
+import com.option.domain.trading.dto.SYMBOL_PATTERN
+import com.option.domain.trading.dto.SignalReportResponse
 import com.option.domain.trading.service.TradingService
+import com.option.global.apiPayLoad.error.CommonErrorCode
 import com.option.global.apiPayLoad.error.TradingErrorCode
 import com.option.global.apiPayLoad.exception.BusinessException
 import com.option.global.apiPayLoad.response.ApiResponse
@@ -27,7 +31,7 @@ import org.springframework.web.bind.annotation.RestController
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 
-@Tag(name = "모의투자", description = "계좌와 주문")
+@Tag(name = "모의투자", description = "계좌, 주문, 시그널 리포트, 시세")
 @RestController
 @RequestMapping("/api/trading")
 class TradingController(
@@ -73,4 +77,20 @@ class TradingController(
     @DeleteMapping("/orders/{clientOrderId}")
     fun cancelOrder(@UserId userId: Long, @PathVariable clientOrderId: UUID): ApiResponse<OrderResponse> =
         ApiResponse.ok(tradingService.cancelOrder(userId, clientOrderId))
+
+    @Operation(
+        summary = "시그널 리포트",
+        description = "등급을 따른 매매와 거스른 매매의 수익 비교. " +
+            "avgForwardReturn5d는 매도 체결일이 아니라 주문에 적용된 발표의 기준일부터 5거래일 수익률",
+    )
+    @GetMapping("/signal-report")
+    fun getSignalReport(@UserId userId: Long): ApiResponse<SignalReportResponse> =
+        ApiResponse.ok(tradingService.getSignalReport(userId))
+
+    @Operation(summary = "지연 시세", description = "주문 화면용 15분 지연 가격, 등급, 체결 예정 시각")
+    @GetMapping("/quotes/{symbol}")
+    fun getQuote(@UserId userId: Long, @PathVariable symbol: String): ApiResponse<QuoteResponse> {
+        if (!symbol.matches(Regex(SYMBOL_PATTERN))) throw BusinessException(CommonErrorCode.INVALID_REQUEST)
+        return ApiResponse.ok(tradingService.getQuote(symbol))
+    }
 }

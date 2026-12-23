@@ -7,7 +7,11 @@ import com.option.domain.market.repository.MarketSessionRepository
 import com.option.domain.trading.dto.CreateAccountRequest
 import com.option.domain.trading.dto.OrderCommand
 import com.option.domain.trading.intake.OrderIntake
+import com.option.domain.trading.repository.FillJdbcRepository
+import com.option.domain.trading.repository.TradingReportJdbcRepository
 import com.option.domain.trading.service.TradingService
+import com.option.domain.trading.service.TradingSymbolCache
+import com.option.global.properties.TradingProperties
 import com.option.domain.user.dto.request.SignUpRequest
 import com.option.domain.user.repository.UserRepository
 import com.option.domain.user.service.AuthService
@@ -48,6 +52,9 @@ class TradingControllerIntegrationTest : TradingTestSupport() {
     @Autowired lateinit var authService: AuthService
     @Autowired lateinit var users: UserRepository
     @Autowired lateinit var dataSource: DataSource
+    @Autowired lateinit var symbolCache: TradingSymbolCache
+    @Autowired lateinit var reports: TradingReportJdbcRepository
+    @Autowired lateinit var fills: FillJdbcRepository
 
     private val later = T0.plusSeconds(3600)
 
@@ -318,8 +325,13 @@ class TradingControllerIntegrationTest : TradingTestSupport() {
     }
 
     // 지정한 시각에 취소를 누른다
-    private fun cancelAt(command: OrderCommand, at: Instant) =
-        inTx { TradingService(repository, orderIntake, sessions, Clock.fixed(at, ZoneOffset.UTC)).cancelOrder(command.accountId, command.clientOrderId) }
+    private fun cancelAt(command: OrderCommand, at: Instant) = inTx {
+        val service = TradingService(
+            repository, orderIntake, sessions, Clock.fixed(at, ZoneOffset.UTC),
+            symbolCache, reports, fills, TradingProperties(),
+        )
+        service.cancelOrder(command.accountId, command.clientOrderId)
+    }
 
     private fun order(acceptedAt: String, eligibleFrom: String): OrderCommand =
         buy(1, 100).copy(clientOrderId = UUID.randomUUID(), acceptedAt = et(acceptedAt), eligibleFrom = et(eligibleFrom))

@@ -5,6 +5,7 @@ import com.fasterxml.jackson.core.JsonToken
 import com.fasterxml.jackson.databind.DeserializationContext
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize
 import com.fasterxml.jackson.databind.deser.std.StdDeserializer
+import com.option.domain.model.calculator.ta.Grade
 import com.option.domain.trading.vo.OrderSide
 import com.option.domain.trading.vo.OrderStatus
 import com.option.domain.trading.vo.RejectReason
@@ -27,6 +28,8 @@ class IntegerOnlyDeserializer : StdDeserializer<Long>(Long::class.java) {
         if (p.hasToken(JsonToken.VALUE_NUMBER_INT)) p.longValue else ctxt.handleUnexpectedToken(Long::class.java, p) as Long
 }
 
+const val SYMBOL_PATTERN = "[A-Za-z0-9.\\-]{1,16}"
+
 data class CreateAccountRequest(
     // 1달러에서 1,000만 달러
     @field:Min(100) @field:Max(1_000_000_000)
@@ -36,7 +39,7 @@ data class CreateAccountRequest(
 
 data class PlaceOrderRequest(
     val clientOrderId: UUID,
-    @field:Pattern(regexp = "[A-Za-z0-9.\\-]{1,16}")
+    @field:Pattern(regexp = SYMBOL_PATTERN)
     val symbol: String,
     val side: OrderSide,
     @field:Min(100)
@@ -125,4 +128,43 @@ data class AccountResponse(
     val cashReservedCents: Long,
     val createdAt: Instant,
     val positions: List<PositionView>,
+)
+
+// totalCostCents가 0이면 returnRate는 null
+data class SignalGroupReport(
+    val signal: SignalType,
+    val buyOrderCount: Int,
+    val totalCostCents: Long,
+    val realizedPnlCents: Long,
+    val unrealizedPnlCents: Long,
+    val totalPnlCents: Long,
+    val returnRate: Double?,
+    val sellOrderCount: Int,
+    val evaluatedSellCount: Int,
+    val avgForwardReturn5d: Double?,
+)
+
+data class SignalReportSummary(
+    val buyOrderCount: Int,
+    val totalCostCents: Long,
+    val realizedPnlCents: Long,
+    val unrealizedPnlCents: Long,
+    val totalPnlCents: Long,
+    val returnRate: Double?,
+    val sellOrderCount: Int,
+)
+
+data class SignalReportResponse(val summary: SignalReportSummary, val groups: List<SignalGroupReport>)
+
+data class QuoteResponse(
+    val symbol: String,
+    val delayedPrice: BigDecimal?,
+    val barAt: Instant?,
+    // MINUTE_BAR, DAILY_CLOSE, NONE
+    val priceSource: String,
+    val grade: Grade?,
+    val publicationId: Long?,
+    val halted: Boolean,
+    val estimatedFillBarAt: Instant?,
+    val estimatedConfirmAt: Instant?,
 )

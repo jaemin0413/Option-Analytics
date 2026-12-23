@@ -14,5 +14,6 @@ enum class TradingErrorCode(
     INVALID_ORDER(HttpStatus.BAD_REQUEST, "T005", "매수는 금액만, 매도는 수량만 지정합니다."),
     ORDER_NOT_CANCELLABLE(HttpStatus.CONFLICT, "T006", "대기 중인 주문만 취소할 수 있습니다."),
     CANCEL_DEADLINE_PASSED(HttpStatus.CONFLICT, "T007", "취소 가능 시각이 지났습니다."),
+    UNKNOWN_SYMBOL(HttpStatus.BAD_REQUEST, "T008", "거래할 수 없는 종목입니다."),
     INTAKE_TIMEOUT(HttpStatus.SERVICE_UNAVAILABLE, "T009", "주문 접수 시간이 초과됐습니다. 같은 주문 ID로 다시 시도해 주세요."),
 }
