@@ -52,9 +52,12 @@ abstract class TradingTestSupport : IntegrationTest() {
 
     fun bar(symbol: String, at: Instant, open: String) {
         jdbc.update(
-            "INSERT INTO minute_bar (symbol, bar_at, open_price, close_price) VALUES (?, ?::timestamptz, ?, ?)",
+            "INSERT INTO minute_bar (symbol, bar_at, open_price, high_price, low_price, close_price) " +
+                "VALUES (?, ?::timestamptz, ?, ?, ?, ?)",
             symbol,
             at.toString(),
+            BigDecimal(open),
+            BigDecimal(open),
             BigDecimal(open),
             BigDecimal(open),
         )

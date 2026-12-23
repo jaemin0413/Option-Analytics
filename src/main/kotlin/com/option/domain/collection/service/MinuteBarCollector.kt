@@ -1,6 +1,7 @@
 package com.option.domain.collection.service
 
 import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.option.domain.collection.client.AlpacaClient
 import com.option.domain.market.entity.MarketSession
@@ -15,6 +16,8 @@ import com.option.global.properties.TradingProperties
 import io.micrometer.core.instrument.MeterRegistry
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
@@ -130,21 +133,40 @@ class MinuteBarCollector(
                     // 장전·장후·휴장일 봉은 버린다
                     val session = sessions[barAt.atZone(MarketTime.ET).toLocalDate()] ?: continue
                     if (barAt.isBefore(session.openAt) || !barAt.isBefore(session.closeAt)) continue
-                    val open = bar.path("o").decimalValue()
-                    val close = bar.path("c").decimalValue()
-                    if (open.signum() <= 0 || close.signum() <= 0) {
-                        logger.warn("가격이 0 이하인 분봉 제외 symbol={} barAt={}", symbol, barAt)
+                    // 없거나 숫자가 아닌 가격과 컬럼 범위 밖 가격은 묶음 전체의 저장을 실패시키므로 여기서 거른다
+                    val open = price(bar.path("o"))
+                    val close = price(bar.path("c"))
+                    if (open == null || close == null) {
+                        logger.warn("가격이 잘못된 분봉 제외 symbol={} barAt={}", symbol, barAt)
                         invalidPrices.increment()
                         continue
                     }
-                    bars += MinuteBarRow(symbol, barAt, open, close)
+                    // 체결은 시가만 쓴다. 표시용 값이 잘못됐다고 봉을 버리면 다음 봉 가격에 체결되므로 보정해 저장한다
+                    val parsedHigh = price(bar.path("h"))
+                    val parsedLow = price(bar.path("l"))
+                    val rawVolume = bar.path("v")
+                    val high = maxOf(open, close, parsedHigh ?: open)
+                    val low = minOf(open, close, parsedLow ?: open)
+                    val volume = if (rawVolume.canConvertToLong()) rawVolume.longValue().coerceAtLeast(0) else 0L
+                    if (parsedHigh == null || high.compareTo(parsedHigh) != 0 || parsedLow == null || low.compareTo(parsedLow) != 0 ||
+                        !rawVolume.canConvertToLong() || rawVolume.longValue() < 0
+                    ) {
+                        logger.warn("고가·저가·거래량을 보정한 분봉 symbol={} barAt={}", symbol, barAt)
+                    }
+                    bars += MinuteBarRow(symbol, barAt, open, high, low, close, volume)
                 }
             }
         }
         return bars
     }
 
+    // 범위를 먼저 본다. 극단적인 지수는 setScale이 감당하지 못한다
+    private fun price(node: JsonNode): BigDecimal? =
+        if (node.isNumber && node.decimalValue() in PRICE_RANGE) node.decimalValue().setScale(6, RoundingMode.HALF_UP) else null
+
     private companion object {
+        // minute_bar 가격 컬럼 NUMERIC(18,6)에 들어가는 범위
+        val PRICE_RANGE = BigDecimal("0.000001")..BigDecimal("999999999999.999999")
         const val CHUNK = 100
         val NOTHING = MinuteBarCollectResult(null, 0, null, null)
     }

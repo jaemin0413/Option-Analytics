@@ -72,7 +72,7 @@ class MinuteBarJobIntegrationTest : TradingTestSupport() {
     }
 
     private fun bars(vararg prices: Pair<Instant, Int>) = Reply(
-        body = """{"bars":{"AAA":[${prices.joinToString(",") { (at, price) -> """{"t":"$at","o":$price,"c":$price}""" }}]},""" +
+        body = """{"bars":{"AAA":[${prices.joinToString(",") { (at, price) -> """{"t":"$at","o":$price,"h":$price,"l":$price,"c":$price,"v":1}""" }}]},""" +
             """"next_page_token":null}""",
     )
 

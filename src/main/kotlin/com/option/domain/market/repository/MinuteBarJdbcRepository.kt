@@ -9,7 +9,15 @@ import java.math.BigDecimal
 import java.time.Instant
 import java.time.OffsetDateTime
 
-data class MinuteBarRow(val symbol: String, val barAt: Instant, val openPrice: BigDecimal, val closePrice: BigDecimal)
+data class MinuteBarRow(
+    val symbol: String,
+    val barAt: Instant,
+    val openPrice: BigDecimal,
+    val highPrice: BigDecimal,
+    val lowPrice: BigDecimal,
+    val closePrice: BigDecimal,
+    val volume: Long,
+)
 
 data class LatestMinuteBar(val symbol: String, val barAt: Instant, val closePrice: BigDecimal)
 
@@ -23,15 +31,39 @@ class MinuteBarJdbcRepository(private val jdbc: JdbcTemplate) {
 
     // 실제로 새로 들어간 행 수를 돌려준다
     fun insertAll(bars: List<MinuteBarRow>): Int = jdbc.batchUpdate(
-        "INSERT INTO minute_bar (symbol, bar_at, open_price, close_price) VALUES (?, ?, ?, ?) ON CONFLICT (symbol, bar_at) DO NOTHING",
+        "INSERT INTO minute_bar (symbol, bar_at, open_price, high_price, low_price, close_price, volume) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (symbol, bar_at) DO NOTHING",
         bars,
         1000,
     ) { ps, bar ->
         ps.setString(1, bar.symbol)
         ps.setInstant(2, bar.barAt)
         ps.setBigDecimal(3, bar.openPrice)
-        ps.setBigDecimal(4, bar.closePrice)
+        ps.setBigDecimal(4, bar.highPrice)
+        ps.setBigDecimal(5, bar.lowPrice)
+        ps.setBigDecimal(6, bar.closePrice)
+        ps.setLong(7, bar.volume)
     }.sumOf { it.sum() }
+
+    fun findBars(symbol: String, from: Instant): List<MinuteBarRow> = jdbc.query(
+        "SELECT symbol, bar_at, open_price, high_price, low_price, close_price, volume FROM minute_bar " +
+            "WHERE symbol = ? AND bar_at >= ? ORDER BY bar_at ASC",
+        PreparedStatementSetter {
+            it.setString(1, symbol)
+            it.setInstant(2, from)
+        },
+        RowMapper { rs, _ ->
+            MinuteBarRow(
+                rs.getString("symbol"),
+                rs.getObject("bar_at", OffsetDateTime::class.java).toInstant(),
+                rs.getBigDecimal("open_price"),
+                rs.getBigDecimal("high_price"),
+                rs.getBigDecimal("low_price"),
+                rs.getBigDecimal("close_price"),
+                rs.getLong("volume"),
+            )
+        },
+    )
 
     fun deleteBefore(cutoff: Instant): Int =
         jdbc.update("DELETE FROM minute_bar WHERE bar_at < ?", PreparedStatementSetter { it.setInstant(1, cutoff) })
@@ -39,7 +71,10 @@ class MinuteBarJdbcRepository(private val jdbc: JdbcTemplate) {
     fun findLatestCloses(symbols: Collection<String>): Map<String, LatestMinuteBar> {
         if (symbols.isEmpty()) return emptyMap()
         return jdbc.query(
-            "SELECT DISTINCT ON (symbol) symbol, bar_at, close_price FROM minute_bar WHERE symbol = ANY (?) ORDER BY symbol, bar_at DESC",
+            // 종목당 최신 한 행만 읽는다
+            "SELECT s.symbol, b.bar_at, b.close_price FROM unnest(?::varchar[]) AS s(symbol) " +
+                "CROSS JOIN LATERAL (SELECT m.bar_at, m.close_price FROM minute_bar m " +
+                "WHERE m.symbol = s.symbol ORDER BY m.bar_at DESC LIMIT 1) b",
             PreparedStatementSetter { it.setArray(1, it.connection.createArrayOf("varchar", symbols.toTypedArray())) },
             RowMapper { rs, _ ->
                 LatestMinuteBar(

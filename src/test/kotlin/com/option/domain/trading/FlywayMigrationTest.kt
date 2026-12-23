@@ -101,6 +101,25 @@ class FlywayMigrationTest {
     }
 
     @Test
+    fun `V2는 기존 분봉의 고가·저가를 시가와 종가로 채우고 거래량을 0으로 둔다`() {
+        val url = url("backfill")
+        flyway(url).target("1").load().migrate()
+        connect("backfill").use {
+            it.createStatement().execute(
+                "INSERT INTO minute_bar (symbol, bar_at, open_price, close_price) " +
+                    "VALUES ('UP', now(), 10, 12), ('DOWN', now(), 12, 10)",
+            )
+        }
+
+        migrate(url)
+
+        connect("backfill").use {
+            assertThat(it.strings("SELECT concat_ws(',', symbol, high_price, low_price, volume) FROM minute_bar ORDER BY symbol"))
+                .containsExactly("DOWN,12.000000,10.000000,0", "UP,12.000000,10.000000,0")
+        }
+    }
+
+    @Test
     fun `인덱스와 저장 옵션이 설계대로다`() {
         migrate(url("indexes"))
 
@@ -122,10 +141,17 @@ class FlywayMigrationTest {
 
         connect("prices").use {
             fun run(sql: String) = it.createStatement().execute(sql)
-            listOf("0, 1", "-1, 1", "1, 0", "1, -1").forEach { prices ->
-                assertThatThrownBy { run("INSERT INTO minute_bar (symbol, bar_at, open_price, close_price) VALUES ('AAA', now(), $prices)") }
-                    .`as`(prices).hasMessageContaining("_price_check")
-            }
+            fun bar(values: String) = run(
+                "INSERT INTO minute_bar (symbol, bar_at, open_price, high_price, low_price, close_price, volume) " +
+                    "VALUES ('AAA', now(), $values)",
+            )
+            // 시가, 고가, 저가, 종가, 거래량
+            listOf("0, 1, 0, 1, 0", "-1, 1, -1, 1, 0", "1, 1, 0, 0, 0", "1, 1, -1, -1, 0", "0, 0, 0, 0, 0", "1, 1, 0, 1, 0")
+                .forEach { values -> assertThatThrownBy { bar(values) }.`as`(values).hasMessageContaining("_price_check") }
+            listOf("10, 9, 8, 9, 0", "8, 9, 8, 10, 0", "10, 10, 10, 9, 0", "9, 10, 10, 10, 0")
+                .forEach { values -> assertThatThrownBy { bar(values) }.`as`(values).hasMessageContaining("minute_bar_ohlc_check") }
+            assertThatThrownBy { bar("1, 1, 1, 1, -1") }.hasMessageContaining("minute_bar_volume_check")
+            bar("10, 12, 9, 11, 0")
             run("INSERT INTO trading_account (account_id, cash_available) VALUES (1, 100)")
             run(
                 "INSERT INTO trade_order (account_id, client_order_id, request_hash, symbol, side, amount_cents, status, accepted_at, eligible_from) " +

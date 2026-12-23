@@ -63,7 +63,7 @@ class MinuteBarCollectorTest : TradingTestSupport() {
     private fun context() = jobRunner.start(job, LocalDate.of(2026, 12, 21))
 
     private fun reply(vararg times: Instant, symbol: String = "AAA", price: String = "10") = Reply(
-        body = """{"bars":{"$symbol":[${times.joinToString(",") { """{"t":"$it","o":$price,"c":$price}""" }}]},"next_page_token":null}""",
+        body = """{"bars":{"$symbol":[${times.joinToString(",") { """{"t":"$it","o":$price,"h":$price,"l":$price,"c":$price,"v":1}""" }}]},"next_page_token":null}""",
     )
 
     private fun storedTimes(): List<Instant> = jdbc.query("SELECT bar_at FROM minute_bar ORDER BY bar_at") { rs, _ ->
@@ -174,8 +174,8 @@ class MinuteBarCollectorTest : TradingTestSupport() {
         fakeAlpaca.once(
             path,
             Reply(
-                body = """{"bars":{"AAA":[${(kept + dropped).joinToString(",") { """{"t":"$it","o":10,"c":10}""" }}],""" +
-                    """"BBB":[{"t":"${et("2026-12-24T10:00")}","o":0,"c":10}]},"next_page_token":null}""",
+                body = """{"bars":{"AAA":[${(kept + dropped).joinToString(",") { """{"t":"$it","o":10,"h":10,"l":10,"c":10,"v":1}""" }}],""" +
+                    """"BBB":[{"t":"${et("2026-12-24T10:00")}","o":0,"h":10,"l":10,"c":10,"v":1}]},"next_page_token":null}""",
             ),
         )
 
@@ -183,6 +183,70 @@ class MinuteBarCollectorTest : TradingTestSupport() {
 
         assertThat(storedTimes()).containsExactlyElementsOf(kept)
         assertThat(registry.get("trading.minute_bar.invalid_price").counter().count()).isEqualTo(1.0)
+    }
+
+    // 시가 10, 종가 11인 1분 간격 봉. fields는 나머지 값이다
+    private fun replyBars(fields: List<String>) {
+        val bars = fields.mapIndexed { minute, rest ->
+            """{"t":"${et("2026-12-21T09:30").plusSeconds(minute * 60L)}",$rest}"""
+        }
+        fakeAlpaca.once(path, Reply(body = """{"bars":{"AAA":[${bars.joinToString(",")}]},"next_page_token":null}"""))
+    }
+
+    private fun storedOhlcv(): List<String> = jdbc.queryForList(
+        "SELECT concat_ws(',', open_price, high_price, low_price, close_price, volume) FROM minute_bar ORDER BY bar_at",
+        String::class.java,
+    )
+
+    private fun ohlcv(high: String, low: String, volume: Long) = "10.000000,$high,$low,11.000000,$volume"
+
+    private fun invalidPriceCount() = registry.get("trading.minute_bar.invalid_price").counter().count()
+
+    @Test
+    fun `OHLCV를 저장하고 고가·저가·거래량이 잘못된 값은 보정해 저장한다`() {
+        tradingDay("2026-12-21")
+        val noHigh = ohlcv("11.000000", "9.000000", 1)
+        val noLow = ohlcv("13.000000", "10.000000", 1)
+        fun volume(value: Long) = ohlcv("13.000000", "9.000000", value)
+        val cases = listOf(
+            """"h":12.5,"l":9.25,"v":3000000000""" to ohlcv("12.500000", "9.250000", 3_000_000_000),
+            """"l":9,"v":1""" to noHigh, // h 없음
+            """"h":"13","l":9,"v":1""" to noHigh,
+            """"h":10.5,"l":9,"v":1""" to noHigh, // h < 종가
+            """"h":13,"v":1""" to noLow, // l 없음
+            """"h":13,"l":10.5,"v":1""" to noLow, // l > 시가
+            """"h":13,"l":0,"v":1""" to noLow,
+            """"h":13,"l":9""" to volume(0), // v 없음
+            """"h":13,"l":9,"v":-1""" to volume(0),
+            """"h":13,"l":9,"v":"1"""" to volume(0),
+            """"h":13,"l":9,"v":1.5""" to volume(1),
+        )
+        replyBars(cases.map { """"o":10,"c":11,${it.first}""" })
+
+        val result = collector(et("2026-12-21T10:00")).collect(context())
+
+        assertThat(result.barsInserted).isEqualTo(cases.size)
+        assertThat(storedOhlcv()).containsExactlyElementsOf(cases.map { it.second })
+        assertThat(invalidPriceCount()).isZero()
+    }
+
+    @Test
+    fun `DB 범위를 벗어난 가격은 그 봉만 버린다`() {
+        tradingDay("2026-12-21")
+        replyBars(
+            listOf(
+                """"o":10,"c":11,"h":12,"l":9,"v":1""",
+                """"o":0.0000001,"c":11,"h":12,"l":9,"v":1""",
+                """"o":10,"c":1000000000000,"h":12,"l":9,"v":1""",
+                """"o":10,"c":11,"h":1000000000000,"l":9,"v":1""",
+            ),
+        )
+
+        collector(et("2026-12-21T10:00")).collect(context())
+
+        assertThat(storedOhlcv())
+            .containsExactly(ohlcv("12.000000", "9.000000", 1), ohlcv("11.000000", "9.000000", 1))
+        assertThat(invalidPriceCount()).isEqualTo(2.0)
     }
 
     @Test
