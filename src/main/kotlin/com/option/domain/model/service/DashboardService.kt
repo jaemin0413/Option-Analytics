@@ -99,7 +99,7 @@ class DashboardService(
 
     // 등급 변화가 비교하는 마지막 공개 발표
     private fun prior(base: LocalDate): Publication? =
-        publicationRepository.findFirstBySessionDateLessThanAndStatusOrderBySessionDateDesc(base, PublicationStatus.PUBLISHED)
+        publicationRepository.findFirstBySessionDateLessThanAndStatusOrderBySessionDateDescPublicationIdDesc(base, PublicationStatus.PUBLISHED)
 
     // 직전 공개 발표와 등급이 다른 종목만, 점수 변화가 큰 순. 직전 행이 없는 종목은 뺀다
     private fun changes(prior: Publication?, today: Map<String, TaScore>, instruments: Map<String, Instrument>): List<GradeChangeResponse> {

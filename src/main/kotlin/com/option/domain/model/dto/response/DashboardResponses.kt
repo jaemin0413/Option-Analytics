@@ -9,6 +9,7 @@ import com.option.domain.market.vo.EventType
 import com.option.domain.market.vo.SymbolGroup
 import com.option.domain.model.calculator.RiskCalculator
 import com.option.domain.model.calculator.ta.Grade
+import com.option.domain.model.calculator.ta.TaRules
 import com.option.domain.model.calculator.ta.TaScoreCalculator
 import com.option.domain.model.entity.MarketRisk
 import com.option.domain.model.entity.Publication
@@ -58,6 +59,9 @@ data class CategoryResponse(
     val value: Double?,
 ) {
     companion object {
+        // TaRules.CATEGORIES 순서의 값에 이름을 붙인다
+        fun of(values: List<Double?>): List<CategoryResponse> = TaRules.CATEGORIES.zip(values, ::CategoryResponse)
+
         // 범주 8개를 TaRules.CATEGORIES 순서로
         fun of(row: TaScore): List<CategoryResponse> = listOf(
             CategoryResponse("trend", row.trend),
