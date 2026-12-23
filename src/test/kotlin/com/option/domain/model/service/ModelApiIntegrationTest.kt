@@ -465,6 +465,23 @@ class ModelApiIntegrationTest : IntegrationTest() {
         assertThat(data("/api/tickers?q=c").map { it["symbol"].asText() }).containsExactly("CCC")
     }
 
+    @Test
+    fun `이름이 비어 저장된 기타 ETF도 응답에는 한글 이름이 나간다`() {
+        val symbols = listOf("GLD", "SOXX", "DRAM")
+        instruments.saveAll(symbols.map { Instrument(symbol = it, name = null, symbolGroup = SymbolGroup.OTHER_ETF, inSp500 = false, asOfDate = null) })
+        val before = publish(prior)
+        val today = publish(base)
+        taScores.insertAll(listOf(row(before, "SOXX", Grade.NEUTRAL, 1.0)))
+        taScores.insertAll(symbols.map { row(today, it, Grade.UP, 7.0) })
+        val names = mapOf("GLD" to "금 ETF", "SOXX" to "아이셰어즈 반도체 ETF", "DRAM" to "라운드힐 메모리 반도체 ETF")
+
+        fun named(list: JsonNode) = list.associate { it["symbol"].asText() to it["name"].asText() }
+        assertThat(named(data("/api/tickers"))).isEqualTo(names)
+        assertThat(named(data("/api/tickers?q=soxx"))).containsValue(names["SOXX"])
+        assertThat(data("/api/tickers/SOXX")["analysis"]["name"].asText()).isEqualTo(names["SOXX"])
+        assertThat(named(data("/api/dashboard")["changes"])).isEqualTo(mapOf("SOXX" to names["SOXX"]))
+    }
+
     private fun option(strike: Double, type: OptionType, expiry: LocalDate, oi: Long?, session: LocalDate = base): OptionDaily {
         val code = "AAA" + expiry.format(java.time.format.DateTimeFormatter.ofPattern("yyMMdd")) +
             (if (type == OptionType.CALL) "C" else "P") + "%08d".format((strike * 1000).toLong())

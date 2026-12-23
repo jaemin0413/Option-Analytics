@@ -4,6 +4,7 @@ import com.option.domain.market.entity.EventCalendar
 import com.option.domain.market.entity.Instrument
 import com.option.domain.market.util.MarketTime
 import com.option.domain.market.util.SessionCalendar
+import com.option.domain.market.vo.EtfNames
 import com.option.domain.market.vo.EventType
 import com.option.domain.market.vo.SymbolGroup
 import com.option.domain.model.calculator.RiskCalculator
@@ -93,7 +94,7 @@ data class SummaryResponse(
     companion object {
         fun of(row: TaScore, instrument: Instrument, close: Double?) = SummaryResponse(
             symbol = row.symbol,
-            name = instrument.name,
+            name = EtfNames.displayName(instrument),
             group = instrument.symbolGroup,
             close = close,
             grade = row.grade,
@@ -131,7 +132,7 @@ data class GradeChangeResponse(
 ) {
     companion object {
         fun of(instrument: Instrument, prior: TaScore, current: TaScore) =
-            GradeChangeResponse(instrument.symbol, instrument.name, instrument.symbolGroup, JudgedResponse.of(prior), JudgedResponse.of(current))
+            GradeChangeResponse(instrument.symbol, EtfNames.displayName(instrument), instrument.symbolGroup, JudgedResponse.of(prior), JudgedResponse.of(current))
     }
 }
 

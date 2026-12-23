@@ -1,6 +1,7 @@
 package com.option.domain.model.dto.response
 
 import com.option.domain.market.entity.Instrument
+import com.option.domain.market.vo.EtfNames
 import com.option.domain.market.vo.SymbolGroup
 import com.option.domain.model.calculator.ta.Grade
 import com.option.domain.model.vo.HitRateMode
@@ -13,7 +14,7 @@ data class TickerItemResponse(
     val group: SymbolGroup,
 ) {
     companion object {
-        fun from(instrument: Instrument) = TickerItemResponse(instrument.symbol, instrument.name, instrument.symbolGroup)
+        fun from(instrument: Instrument) = TickerItemResponse(instrument.symbol, EtfNames.displayName(instrument), instrument.symbolGroup)
     }
 }
 
