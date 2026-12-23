@@ -1,6 +1,8 @@
 package com.option.domain.trading
 
+import com.option.domain.market.entity.MarketSession
 import com.option.domain.market.entity.StockDaily
+import com.option.domain.market.repository.MarketSessionRepository
 import com.option.domain.market.repository.StockDailyRepository
 import com.option.domain.model.calculator.ta.Grade
 import com.option.domain.model.entity.Publication
@@ -10,6 +12,7 @@ import com.option.domain.model.repository.TaScoreBatchRepository
 import com.option.domain.model.vo.PublicationStatus
 import com.option.domain.trading.dto.OrderCommand
 import com.option.domain.trading.engine.EngineResult
+import com.option.domain.trading.repository.FillJdbcRepository
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
@@ -30,6 +33,8 @@ class FillEngineIntegrationTest : TradingTestSupport() {
     @Autowired lateinit var taScores: TaScoreBatchRepository
     @Autowired lateinit var stockDaily: StockDailyRepository
     @Autowired lateinit var dataSource: DataSource
+    @Autowired lateinit var fills: FillJdbcRepository
+    @Autowired lateinit var sessions: MarketSessionRepository
 
     private val later = T0.plusSeconds(3600)
 
@@ -260,6 +265,168 @@ class FillEngineIntegrationTest : TradingTestSupport() {
         assertThat(result.splitGuardSkipped).isEqualTo(1)
         assertThat(row(split)["status"]).isEqualTo("OPEN")
         assertThat(row(normal)["status"]).isEqualTo("FILLED")
+        assertReconciled()
+    }
+
+    private fun close(date: Int, price: Double) = stockDaily.save(
+        StockDaily(
+            symbol = "AAA", sessionDate = LocalDate.of(2026, 12, date), feed = "sip", openPrice = price, highPrice = price,
+            lowPrice = price, closeRaw = price, closeAdj = price, volume = 1, tradeCount = null, vwap = null, receivedAt = T0,
+        ),
+    )
+
+    @Test
+    fun `분할이 의심된 종목은 해제할 때까지 다음 거래일에도 보류한다`() {
+        account(1)
+        previousClose100("AAA")
+        val first = buy(1, 100)
+        accept(first)
+        bar("AAA", T0.plusSeconds(60), "50")
+        assertThat(engine.fill(later).splitGuardSkipped).isEqualTo(1)
+        assertThat(jdbc.queryForMap("SELECT * FROM trading_symbol_halt").let {
+            listOf(it["symbol"], it["reason"], it["detected_date"].toString(), it["reference_price"].toString(), it["observed_price"].toString())
+        }).containsExactly("AAA", "SPLIT_SUSPECTED", "2026-12-21", "100.000000", "50.000000")
+        engine.expireOrders(later)
+
+        // 다음 거래일에는 전일 종가가 맞아도 정지라 보류한다
+        val nextDay = T0.plusSeconds(86_400)
+        close(21, 50.0)
+        val second = buy(1, 100, at = nextDay)
+        accept(second)
+        bar("AAA", nextDay.plusSeconds(60), "50")
+        assertThat(engine.fill(nextDay.plusSeconds(600)).splitGuardSkipped).isEqualTo(1)
+        assertThat(row(second)["status"]).isEqualTo("OPEN")
+
+        assertThat(fills.releaseHalt("AAA")).isTrue()
+        assertThat(fills.releaseHalt("AAA")).isFalse()
+        assertThat(engine.fill(nextDay.plusSeconds(600)).filled).isEqualTo(1)
+        assertThat(row(second)["status"]).isEqualTo("FILLED")
+        assertThat(row(first)["status"]).isEqualTo("EXPIRED")
+        assertReconciled()
+    }
+
+    @Test
+    fun `분할 정지로 보류한 주문은 분봉이 있어도 마감에 만료하고 예약을 푼다`() {
+        account(1)
+        previousClose100("AAA")
+        accept(buy(1, 1_000))
+        bar("AAA", T0.plusSeconds(60), "100")
+        engine.fill(later)
+
+        val nextDay = T0.plusSeconds(86_400)
+        close(21, 100.0)
+        val held = listOf(buy(1, 500, at = nextDay), sell(1, "0.1", at = nextDay))
+        accept(*held.toTypedArray())
+        bar("AAA", nextDay.plusSeconds(60), "50")
+        assertThat(engine.fill(nextDay.plusSeconds(600)).splitGuardSkipped).isEqualTo(2)
+
+        assertThat(engine.expireOrders(nextDay.plusSeconds(600)).expired).isEqualTo(2)
+
+        assertThat(held.map { row(it)["status"] }).containsOnly("EXPIRED")
+        assertThat(cash(1)).isEqualTo(99_000L to 0L)
+        assertThat(positions(1).single().reservedQuantity.signum()).isZero()
+        assertThat(count("cash_ledger WHERE event_type = 'EXPIRE_RELEASE'")).isEqualTo(1)
+        assertReconciled()
+    }
+
+    // T0의 n일 뒤. 0이 12-21 월요일
+    private fun day(n: Long) = T0.plusSeconds(86_400 * n)
+
+    private fun tradingDays() = (21..23).forEach {
+        val date = LocalDate.of(2026, 12, it)
+        sessions.save(MarketSession(date, Instant.parse("${date}T14:30:00Z"), Instant.parse("${date}T21:00:00Z")))
+    }
+
+    private fun holdAaaFromMonday() {
+        tradingDays()
+        account(1)
+        accept(buy(1, 1_000))
+        bar("AAA", T0.plusSeconds(60), "100")
+        assertThat(engine.fill(T0.plusSeconds(600)).filled).isEqualTo(1)
+    }
+
+    private fun haltDates() =
+        jdbc.queryForList("SELECT detected_date::text FROM trading_symbol_halt WHERE released_at IS NULL", String::class.java)
+
+    @Test
+    fun `주문이 없어도 보유 종목의 분할은 정지하고 다음 날 매도도 보류한다`() {
+        holdAaaFromMonday()
+        bar("AAA", day(1), "50")
+        engine.fill(day(1).plusSeconds(600))
+        assertThat(haltDates()).containsExactly("2026-12-22")
+
+        val sold = sell(1, "0.05", at = day(2))
+        accept(sold)
+        bar("AAA", day(2).plusSeconds(60), "50")
+
+        assertThat(engine.fill(day(2).plusSeconds(600)).splitGuardSkipped).isEqualTo(1)
+        assertThat(row(sold)["status"]).isEqualTo("OPEN")
+        assertReconciled()
+    }
+
+    @Test
+    fun `분할일을 건너뛰고 따라잡아도 분할을 감지한다`() {
+        holdAaaFromMonday()
+        close(21, 100.0)
+        close(22, 50.0)
+        bar("AAA", day(1), "50")
+        bar("AAA", day(2), "50")
+
+        engine.fill(day(2).plusSeconds(600))
+
+        assertThat(haltDates()).containsExactly("2026-12-22")
+        assertReconciled()
+    }
+
+    @Test
+    fun `분할 다음 날 처음 산 종목은 정지하지 않는다`() {
+        tradingDays()
+        account(1)
+        close(18, 100.0)
+        bar("AAA", T0, "50")
+        close(21, 50.0)
+        accept(buy(1, 1_000, at = day(1)))
+        bar("AAA", day(1).plusSeconds(60), "50")
+        assertThat(engine.fill(day(1).plusSeconds(600)).filled).isEqualTo(1)
+        bar("AAA", day(2), "50")
+
+        engine.fill(day(2).plusSeconds(600))
+
+        assertThat(count("trading_symbol_halt")).isZero()
+        assertReconciled()
+    }
+
+    @Test
+    fun `당일 해제하면 체결하고 다시 정지하지 않으며 이후 거래일의 급변은 다시 정지한다`() {
+        holdAaaFromMonday()
+        val sold = sell(1, "0.05", at = day(1))
+        accept(sold)
+        bar("AAA", day(1).plusSeconds(60), "50")
+        assertThat(engine.fill(day(1).plusSeconds(600)).splitGuardSkipped).isEqualTo(1)
+
+        assertThat(fills.releaseHalt("AAA")).isTrue()
+        assertThat(engine.fill(day(1).plusSeconds(600)).filled).isEqualTo(1)
+        assertThat(row(sold)["status"]).isEqualTo("FILLED")
+        assertThat(fills.isHalted("AAA")).isFalse()
+
+        bar("AAA", day(2), "25")
+        engine.fill(day(2).plusSeconds(600))
+        assertThat(haltDates()).containsExactly("2026-12-23")
+        assertReconciled()
+    }
+
+    @Test
+    fun `오늘 정지된 종목도 정지 전 거래일의 봉으로는 체결한다`() {
+        holdAaaFromMonday()
+        val sold = sell(1, "0.05", at = T0.plusSeconds(1800))
+        accept(sold)
+        bar("AAA", T0.plusSeconds(1860), "100")
+        bar("AAA", day(1), "50")
+
+        assertThat(engine.fill(day(1).plusSeconds(600)).filled).isEqualTo(1)
+
+        assertThat(row(sold)["status"]).isEqualTo("FILLED")
+        assertThat(haltDates()).containsExactly("2026-12-22")
         assertReconciled()
     }
 

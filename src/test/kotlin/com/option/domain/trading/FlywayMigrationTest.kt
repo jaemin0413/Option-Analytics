@@ -18,7 +18,7 @@ class FlywayMigrationTest {
         fun stop() = postgres.stop()
     }
 
-    private val tables = listOf("cash_ledger", "minute_bar", "trade_lot", "trade_order", "trade_position", "trading_account")
+    private val tables = listOf("cash_ledger", "minute_bar", "trade_lot", "trade_order", "trade_position", "trading_account", "trading_symbol_halt")
 
     private fun url(database: String): String {
         connect(postgres.databaseName).use { it.createStatement().execute("CREATE DATABASE $database") }
@@ -32,13 +32,13 @@ class FlywayMigrationTest {
     )
 
     // application.yml과 같은 설정
-    private fun migrate(url: String) = Flyway.configure()
+    private fun flyway(url: String) = Flyway.configure()
         .dataSource(url, postgres.username, postgres.password)
         .baselineOnMigrate(true)
         .baselineVersion("0")
         .locations("classpath:db/migration")
-        .load()
-        .migrate()
+
+    private fun migrate(url: String) = flyway(url).load().migrate()
 
     private fun Connection.strings(sql: String): List<String> = createStatement().executeQuery(sql).let { rs ->
         generateSequence { if (rs.next()) rs.getString(1) else null }.toList()
@@ -49,20 +49,20 @@ class FlywayMigrationTest {
     )
 
     @Test
-    fun `빈 DB에는 V1이 적용되고 다시 돌려도 변화가 없다`() {
+    fun `빈 DB에는 V1과 V2가 적용되고 다시 돌려도 변화가 없다`() {
         val url = url("fresh")
 
-        assertThat(migrate(url).migrationsExecuted).isEqualTo(1)
+        assertThat(migrate(url).migrationsExecuted).isEqualTo(2)
         assertThat(migrate(url).migrationsExecuted).isZero()
 
         connect("fresh").use {
             assertThat(it.tradingTables()).isEqualTo(tables)
-            assertThat(it.strings("SELECT version FROM flyway_schema_history ORDER BY installed_rank")).containsExactly("1")
+            assertThat(it.strings("SELECT version FROM flyway_schema_history ORDER BY installed_rank")).containsExactly("1", "2")
         }
     }
 
     @Test
-    fun `JPA 테이블이 있는 DB는 V0 베이스라인 뒤 V1만 적용하고 기존 데이터를 그대로 둔다`() {
+    fun `JPA 테이블이 있는 DB는 V0 베이스라인 뒤 V1과 V2를 적용하고 기존 데이터를 그대로 둔다`() {
         val url = url("legacy")
         connect("legacy").use {
             it.createStatement().execute(
@@ -75,14 +75,28 @@ class FlywayMigrationTest {
             )
         }
 
-        assertThat(migrate(url).migrationsExecuted).isEqualTo(1)
+        assertThat(migrate(url).migrationsExecuted).isEqualTo(2)
 
         connect("legacy").use {
             assertThat(it.strings("SELECT version || ':' || type FROM flyway_schema_history ORDER BY installed_rank"))
-                .containsExactly("0:BASELINE", "1:SQL")
+                .containsExactly("0:BASELINE", "1:SQL", "2:SQL")
             assertThat(it.tradingTables()).isEqualTo(tables)
             assertThat(it.strings("SELECT email FROM users")).containsExactly("legacy@example.com")
             assertThat(it.strings("SELECT contract_symbol FROM option_daily")).containsExactly("AAA")
+        }
+    }
+
+    @Test
+    fun `V1만 적용한 DB에는 V2만 더 적용하고 데이터를 남긴다`() {
+        val url = url("upgrade")
+        flyway(url).target("1").load().migrate()
+        connect("upgrade").use { it.createStatement().execute("INSERT INTO trading_account (account_id, cash_available) VALUES (1, 100)") }
+
+        assertThat(migrate(url).migrationsExecuted).isEqualTo(1)
+
+        connect("upgrade").use {
+            assertThat(it.tradingTables()).isEqualTo(tables)
+            assertThat(it.strings("SELECT cash_available FROM trading_account")).containsExactly("100")
         }
     }
 

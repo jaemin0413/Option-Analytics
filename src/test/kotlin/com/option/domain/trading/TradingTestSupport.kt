@@ -39,7 +39,7 @@ abstract class TradingTestSupport : IntegrationTest() {
     fun cleanTrading() {
         jdbc.execute(
             "TRUNCATE cash_ledger, trade_lot, trade_position, trade_order, trading_account, minute_bar, " +
-                "stock_daily, ta_score, publication, market_session RESTART IDENTITY CASCADE",
+                "stock_daily, ta_score, publication, market_session, forward_return, trading_symbol_halt RESTART IDENTITY CASCADE",
         )
     }
 

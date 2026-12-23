@@ -11,6 +11,8 @@ import org.springframework.jdbc.core.RowMapper
 import org.springframework.stereotype.Repository
 import java.math.BigDecimal
 import java.time.Instant
+import java.time.LocalDate
+import java.time.temporal.ChronoUnit
 
 data class FillableOrder(
     val id: Long,
@@ -22,10 +24,29 @@ data class FillableOrder(
     val barAt: Instant,
     val openPrice: BigDecimal,
     val dayOpen: BigDecimal,
-    val previousClose: Double?,
+    val previousClose: BigDecimal?,
     val publicationId: Long?,
     val grade: String?,
     val acceptedAt: Instant,
+    val halted: Boolean,
+    // 해제한 정지의 감지일까지의 봉은 분할 판정을 다시 하지 않는다
+    val splitCleared: Boolean,
+)
+
+data class HeldDayOpen(
+    val symbol: String,
+    val barAt: Instant,
+    val dayOpen: BigDecimal,
+    val previousClose: BigDecimal?,
+)
+
+data class SymbolHalt(
+    val symbol: String,
+    val reason: String,
+    val detectedAt: Instant,
+    val detectedDate: LocalDate,
+    val referencePrice: BigDecimal?,
+    val observedPrice: BigDecimal?,
 )
 
 class Lot(
@@ -97,11 +118,13 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
     fun fillableOrders(accountId: Long, watermark: Instant): List<FillableOrder> = jdbc.query(
         """
         SELECT o.id, o.account_id, o.symbol, o.side, o.amount_cents, o.quantity,
-               bar.bar_at, bar.open_price, opening.day_open, prev.close_raw, pub.publication_id, t.grade, o.accepted_at
+               bar.bar_at, bar.open_price, opening.day_open, prev.close_raw, pub.publication_id, t.grade, o.accepted_at,
+               COALESCE(h.released_at IS NULL AND h.detected_date <= (bar.bar_at AT TIME ZONE 'America/New_York')::date, false) AS halted,
+               COALESCE(h.released_at IS NOT NULL AND h.detected_date >= (bar.bar_at AT TIME ZONE 'America/New_York')::date, false) AS split_cleared
         FROM trade_order o
         CROSS JOIN LATERAL (
             SELECT b.bar_at, b.open_price FROM minute_bar b
-            WHERE b.symbol = o.symbol AND b.bar_at >= o.eligible_from AND b.bar_at <= ?
+            WHERE b.symbol = o.symbol AND b.bar_at >= o.eligible_from AND b.bar_at <= ? AND b.bar_at < $VALID_UNTIL
             ORDER BY b.bar_at LIMIT 1
         ) bar
         CROSS JOIN LATERAL (
@@ -111,9 +134,7 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
             ORDER BY f.bar_at LIMIT 1
         ) opening
         LEFT JOIN LATERAL (
-            SELECT s.close_raw FROM stock_daily s
-            WHERE s.symbol = o.symbol AND s.feed = 'sip' AND s.session_date < (bar.bar_at AT TIME ZONE 'America/New_York')::date
-            ORDER BY s.session_date DESC, s.id DESC LIMIT 1
+            ${previousClose("o.symbol", "(bar.bar_at AT TIME ZONE 'America/New_York')::date")}
         ) prev ON true
         LEFT JOIN LATERAL (
             SELECT p.publication_id FROM publication p
@@ -121,6 +142,7 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
             ORDER BY p.session_date DESC, p.publication_id DESC LIMIT 1
         ) pub ON true
         LEFT JOIN ta_score t ON t.publication_id = pub.publication_id AND t.symbol = o.symbol
+        LEFT JOIN trading_symbol_halt h ON h.symbol = o.symbol
         WHERE o.account_id = ? AND o.status = 'OPEN' AND o.eligible_from <= ?
         ORDER BY bar.bar_at, o.accepted_at, o.id
         """,
@@ -140,12 +162,47 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
                 barAt = rs.instant("bar_at")!!,
                 openPrice = rs.getBigDecimal("open_price"),
                 dayOpen = rs.getBigDecimal("day_open"),
-                previousClose = rs.getObject("close_raw") as Double?,
+                previousClose = rs.getBigDecimal("close_raw"),
                 publicationId = rs.getObject("publication_id") as Long?,
                 grade = rs.getString("grade"),
                 acceptedAt = rs.instant("accepted_at")!!,
+                halted = rs.getBoolean("halted"),
+                splitCleared = rs.getBoolean("split_cleared"),
             )
         },
+    )
+
+    // 보유 종목의 산 날 이후 거래일별 첫 봉. 최근 날짜부터
+    // shortcut: 최근 10일만 본다. 수집이 그보다 오래 멈추면 그 앞의 분할은 주문이 있을 때만 잡힌다
+    fun heldDayOpens(watermark: Instant): List<HeldDayOpen> = jdbc.query(
+        """
+        SELECT held.symbol, first.bar_at, first.open_price, prev.close_raw
+        FROM (SELECT symbol, MIN(acquired_at) AS acquired_at FROM trade_lot WHERE remaining_quantity > 0 GROUP BY symbol) held
+        JOIN market_session s ON s.open_at > held.acquired_at AND s.open_at <= ? AND s.open_at >= ?
+        CROSS JOIN LATERAL (
+            SELECT b.bar_at, b.open_price FROM minute_bar b
+            WHERE b.symbol = held.symbol AND b.bar_at >= s.open_at AND b.bar_at < s.close_at AND b.bar_at <= ?
+            ORDER BY b.bar_at LIMIT 1
+        ) first
+        LEFT JOIN LATERAL (
+            ${previousClose("held.symbol", "s.session_date")}
+        ) prev ON true
+        ORDER BY s.session_date DESC, held.symbol
+        """,
+        PreparedStatementSetter {
+            it.setInstant(1, watermark)
+            it.setInstant(2, watermark.minus(10, ChronoUnit.DAYS))
+            it.setInstant(3, watermark)
+        },
+        RowMapper { rs, _ ->
+            HeldDayOpen(rs.getString("symbol"), rs.instant("bar_at")!!, rs.getBigDecimal("open_price"), rs.getBigDecimal("close_raw"))
+        },
+    )
+
+    // 보유하거나 주문이 대기 중인 종목. 유니버스에서 빠져도 분봉은 받아야 체결된다
+    fun activeSymbols(): List<String> = jdbc.queryForList(
+        "SELECT symbol FROM trade_position WHERE quantity > 0 UNION SELECT symbol FROM trade_order WHERE status = 'OPEN'",
+        String::class.java,
     )
 
     fun openLots(accountId: Long, symbols: Collection<String>): List<Lot> = jdbc.query(
@@ -268,12 +325,18 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
     }
 
     fun expire(accountId: Long, cutoff: Instant, closedAt: Instant): List<ExpiredOrder> = jdbc.query(
-        "UPDATE trade_order SET status = 'EXPIRED', closed_at = ? " +
-            "WHERE account_id = ? AND status = 'OPEN' AND eligible_from <= ? " +
-            // 체결할 분봉이 있는 주문은 만료시키지 않는다
-            "AND NOT EXISTS (SELECT 1 FROM minute_bar b WHERE b.symbol = trade_order.symbol " +
-            "AND b.bar_at >= trade_order.eligible_from AND b.bar_at <= ?) " +
-            "RETURNING id, account_id, symbol, side, amount_cents, quantity",
+        // 유효 거래일 안에 체결할 분봉이 있는 주문은 만료시키지 않는다. 분할 정지로 보류한 봉은 없는 것으로 본다
+        """
+        UPDATE trade_order AS o SET status = 'EXPIRED', closed_at = ?
+        WHERE o.account_id = ? AND o.status = 'OPEN' AND o.eligible_from <= ?
+          AND NOT EXISTS (
+            SELECT 1 FROM minute_bar b
+            WHERE b.symbol = o.symbol AND b.bar_at >= o.eligible_from AND b.bar_at <= ? AND b.bar_at < $VALID_UNTIL
+              AND NOT EXISTS (SELECT 1 FROM trading_symbol_halt h
+                WHERE h.symbol = b.symbol AND h.released_at IS NULL
+                  AND h.detected_date <= (b.bar_at AT TIME ZONE 'America/New_York')::date))
+        RETURNING id, account_id, symbol, side, amount_cents, quantity
+        """,
         PreparedStatementSetter {
             it.setInstant(1, closedAt)
             it.setLong(2, accountId)
@@ -292,6 +355,30 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
         },
     )
 
+    // 여러 워커가 같은 순서로 넣도록 종목 순. 정지 중인 종목은 그대로 두고, 해제한 종목은 더 뒤 날짜의 감지만 다시 정지한다
+    fun recordHalts(halts: List<SymbolHalt>): Int =
+        jdbc.batch(
+            "INSERT INTO trading_symbol_halt (symbol, reason, detected_at, detected_date, reference_price, observed_price) " +
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (symbol) DO UPDATE SET reason = EXCLUDED.reason, " +
+                "detected_at = EXCLUDED.detected_at, detected_date = EXCLUDED.detected_date, " +
+                "reference_price = EXCLUDED.reference_price, observed_price = EXCLUDED.observed_price, released_at = NULL " +
+                "WHERE trading_symbol_halt.released_at IS NOT NULL AND trading_symbol_halt.detected_date < EXCLUDED.detected_date",
+            halts.sortedBy { it.symbol },
+        ) {
+            setString(1, it.symbol)
+            setString(2, it.reason)
+            setInstant(3, it.detectedAt)
+            setObject(4, it.detectedDate)
+            setBigDecimal(5, it.referencePrice)
+            setBigDecimal(6, it.observedPrice)
+        }.sum()
+
+    fun releaseHalt(symbol: String): Boolean =
+        jdbc.update("UPDATE trading_symbol_halt SET released_at = now() WHERE symbol = ? AND released_at IS NULL", symbol) == 1
+
+    fun isHalted(symbol: String): Boolean =
+        jdbc.queryForList("SELECT 1 FROM trading_symbol_halt WHERE symbol = ? AND released_at IS NULL", symbol).isNotEmpty()
+
     fun releasePositions(quantities: Map<PositionKey, BigDecimal>) {
         jdbc.batchExactlyOne(
             "UPDATE trade_position SET reserved_quantity = reserved_quantity - ? WHERE account_id = ? AND symbol = ?",
@@ -301,5 +388,25 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
             setLong(2, key.accountId)
             setString(3, key.symbol)
         }
+    }
+
+    private companion object {
+        // 주문의 유효 거래일 마감. 거래일 자료가 없으면 상한이 없다
+        const val VALID_UNTIL = "COALESCE((SELECT s.close_at FROM market_session s WHERE s.close_at > o.eligible_from " +
+            "ORDER BY s.close_at LIMIT 1), 'infinity'::timestamptz)"
+
+        // day 앞의 가장 최근 종가. 일봉(sip)과 분봉 중 날짜가 늦은 쪽, 같은 날이면 일봉
+        fun previousClose(symbol: String, day: String) = """
+            SELECT c.close_raw FROM (
+                (SELECT s.session_date AS day, s.close_raw::numeric AS close_raw, 1 AS priority FROM stock_daily s
+                 WHERE s.symbol = $symbol AND s.feed = 'sip' AND s.session_date < $day
+                 ORDER BY s.session_date DESC, s.id DESC LIMIT 1)
+                UNION ALL
+                (SELECT (m.bar_at AT TIME ZONE 'America/New_York')::date, m.close_price, 0 FROM minute_bar m
+                 WHERE m.symbol = $symbol AND m.bar_at < (($day)::timestamp AT TIME ZONE 'America/New_York')
+                 ORDER BY m.bar_at DESC LIMIT 1)
+            ) c
+            ORDER BY c.day DESC, c.priority DESC LIMIT 1
+        """
     }
 }

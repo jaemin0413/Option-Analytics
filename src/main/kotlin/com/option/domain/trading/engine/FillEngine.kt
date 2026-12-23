@@ -1,10 +1,12 @@
 package com.option.domain.trading.engine
 
+import com.option.domain.market.util.MarketTime
 import com.option.domain.model.calculator.ta.Grade
 import com.option.domain.trading.repository.FillJdbcRepository
 import com.option.domain.trading.repository.FillableOrder
 import com.option.domain.trading.repository.LedgerEntry
 import com.option.domain.trading.repository.PositionKey
+import com.option.domain.trading.repository.SymbolHalt
 import com.option.domain.trading.vo.LedgerEventType
 import com.option.domain.trading.vo.OrderSide
 import com.option.domain.trading.vo.SignalType
@@ -37,7 +39,6 @@ data class EngineResult(
 
 // 계좌 하나가 트랜잭션 하나다
 // shortcut: 계좌를 하나씩 순회한다. 부하 테스트에서 병목을 확인하면 청크·SKIP LOCKED 2차 패스·반분 격리를 넣는다
-// shortcut: fill·expireOrders를 부르는 스케줄러가 아직 없다. 1분봉 수집을 붙일 때 함께 연결한다
 @Component
 class FillEngine(
     private val repository: FillJdbcRepository,
@@ -55,6 +56,7 @@ class FillEngine(
 
     // accountHook은 쓰기 뒤 커밋 전에 불린다. 테스트에서 불량 계좌를 주입하는 자리
     fun fill(watermark: Instant, accountHook: (Long) -> Unit = {}): EngineResult {
+        haltHeldSplits(watermark)
         val result = forEachAccount(watermark) { accountId -> fillAccount(accountId, watermark).also { accountHook(accountId) } }
         if (result.splitGuardSkipped > 0) logger.warn("주식분할 의심으로 체결 보류 {}건", result.splitGuardSkipped)
         return result
@@ -107,16 +109,25 @@ class FillEngine(
         } || states.any { state -> FATAL_SQL_STATE_PREFIXES.any(state::startsWith) }
     }
 
+    // 주문이 없어도 보유 종목의 분할은 잡아야 평가와 다음 매도가 틀어지지 않는다
+    private fun haltHeldSplits(watermark: Instant) {
+        val halts = repository.heldDayOpens(watermark)
+            .filter { isSplitSuspected(it.dayOpen, it.previousClose) }
+            .distinctBy { it.symbol }
+            .map { splitHalt(it.symbol, it.barAt, it.previousClose!!, it.dayOpen) }
+        if (repository.recordHalts(halts) > 0) logger.warn("주식분할 의심으로 보유 종목 정지 {}", halts.map { it.symbol })
+    }
+
     private fun fillAccount(accountId: Long, watermark: Instant): EngineResult {
         val orders = repository.fillableOrders(accountId, watermark)
         val sellSymbols = orders.filter { it.side == OrderSide.SELL }.map { it.symbol }.distinct()
         val plan = SettlementPlan(if (sellSymbols.isEmpty()) emptyList() else repository.openLots(accountId, sellSymbols))
 
         for (order in orders) {
-            // shortcut: 보류한 주문은 분봉이 있어 만료도 안 되고 OPEN으로 남는다. 운영 전에 해제 방법이 필요하다
-            // shortcut: 분할 판정은 당일뿐이라 다음 거래일 주문은 그대로 체결된다. 스케줄러 연결 전에 종목 정지 상태가 필요하다
             when {
-                isSplitSuspected(order) -> plan.holdSplitSuspect()
+                order.halted || plan.isHalting(order.symbol) -> plan.holdSplitSuspect()
+                !order.splitCleared && isSplitSuspected(order.dayOpen, order.previousClose) ->
+                    plan.holdSplitSuspect(splitHalt(order.symbol, order.barAt, order.previousClose!!, order.dayOpen))
                 order.side == OrderSide.BUY -> settleBuy(order, plan)
                 else -> settleSell(order, plan)
             }
@@ -152,11 +163,19 @@ class FillEngine(
         quantity.multiply(price).movePointRight(2).setScale(0, RoundingMode.DOWN).longValueExact()
 
     // 당일 첫 봉이 전일 종가에서 기준 비율 이상 벌어지면 분할로 의심한다
-    private fun isSplitSuspected(order: FillableOrder): Boolean {
-        val previous = order.previousClose?.let { BigDecimal.valueOf(it) } ?: return false
-        if (previous.signum() <= 0) return false
-        return (order.dayOpen - previous).abs() >= previous.multiply(BigDecimal.valueOf(properties.fill.splitGuardRatio))
+    private fun isSplitSuspected(dayOpen: BigDecimal, previous: BigDecimal?): Boolean {
+        if (previous == null || previous.signum() <= 0) return false
+        return (dayOpen - previous).abs() >= previous.multiply(BigDecimal.valueOf(properties.fill.splitGuardRatio))
     }
+
+    private fun splitHalt(symbol: String, barAt: Instant, previous: BigDecimal, dayOpen: BigDecimal) = SymbolHalt(
+        symbol = symbol,
+        reason = "SPLIT_SUSPECTED",
+        detectedAt = now(),
+        detectedDate = barAt.atZone(MarketTime.ET).toLocalDate(),
+        referencePrice = previous,
+        observedPrice = dayOpen,
+    )
 
     private fun toSignal(side: OrderSide, grade: String?): SignalType {
         val up = when (grade?.let(Grade::valueOf)) {

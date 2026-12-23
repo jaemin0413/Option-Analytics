@@ -7,6 +7,7 @@ import com.option.domain.trading.repository.LedgerEntry
 import com.option.domain.trading.repository.Lot
 import com.option.domain.trading.repository.PositionChange
 import com.option.domain.trading.repository.PositionKey
+import com.option.domain.trading.repository.SymbolHalt
 import com.option.domain.trading.vo.LedgerEventType
 import com.option.domain.trading.vo.SignalType
 import java.math.BigDecimal
@@ -24,10 +25,15 @@ internal class SettlementPlan(openLots: List<Lot>) {
     private val newLots = LinkedHashMap<Long, Lot>()
     private val changedLots = LinkedHashMap<Long, Lot>()
     private val ledger = mutableListOf<LedgerEntry>()
+    private val halts = TreeMap<String, SymbolHalt>()
     private var splitGuardSkipped = 0
 
-    fun holdSplitSuspect() {
+    fun isHalting(symbol: String) = symbol in halts
+
+    // 이미 정지된 종목의 주문은 halt 없이 부른다
+    fun holdSplitSuspect(halt: SymbolHalt? = null) {
         splitGuardSkipped++
+        if (halt != null) halts.putIfAbsent(halt.symbol, halt)
     }
 
     fun rejectZeroFill(order: FillableOrder) {
@@ -61,6 +67,7 @@ internal class SettlementPlan(openLots: List<Lot>) {
         repository.insertLots(newLots.values.toList())
         repository.updateLots(changedLots.values.toList())
         repository.applyCash(ledger)
+        repository.recordHalts(halts.values.toList())
     }
 
     fun toResult() = EngineResult(filled = filled.size, rejected = zeroFills.size, splitGuardSkipped = splitGuardSkipped)
