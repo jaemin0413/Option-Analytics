@@ -121,13 +121,45 @@ data class OrderResponse(
     val signal: SignalType?,
 )
 
-data class PositionView(val symbol: String, val quantity: BigDecimal, val reservedQuantity: BigDecimal)
+// 시세가 없거나 분할 의심으로 정지 중이면 현재가·평가 금액·손익·수익률은 null
+data class PositionView(
+    val symbol: String,
+    val quantity: BigDecimal,
+    val reservedQuantity: BigDecimal,
+    val remainingCostCents: Long = 0,
+    val avgCostPrice: BigDecimal? = null,
+    val currentPrice: BigDecimal? = null,
+    val marketValueCents: Long? = null,
+    val unrealizedPnlCents: Long? = null,
+    val returnRate: Double? = null,
+    val halted: Boolean = false,
+)
 
+// 시세가 없거나 분할 의심으로 정지 중인 보유 종목이 하나라도 있으면 합계 평가 금액·손익·자산은 null
 data class AccountResponse(
     val cashAvailableCents: Long,
     val cashReservedCents: Long,
     val createdAt: Instant,
     val positions: List<PositionView>,
+    val totalCostCents: Long = 0,
+    val totalMarketValueCents: Long? = null,
+    val totalUnrealizedPnlCents: Long? = null,
+    val totalEquityCents: Long? = null,
+)
+
+data class MinuteBarPoint(
+    val barAt: Instant,
+    val open: BigDecimal,
+    val high: BigDecimal,
+    val low: BigDecimal,
+    val close: BigDecimal,
+    val volume: Long,
+)
+
+data class MinuteBarsResponse(
+    val symbol: String,
+    val days: Int,
+    val bars: List<MinuteBarPoint>,
 )
 
 // totalCostCents가 0이면 returnRate는 null

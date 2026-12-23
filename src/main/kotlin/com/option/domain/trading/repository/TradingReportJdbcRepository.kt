@@ -52,6 +52,13 @@ class TradingReportJdbcRepository(
         accountId,
     )
 
+    // 종목별 남은 lot의 원가
+    fun findRemainingCosts(accountId: Long): Map<String, Long> = jdbc.query(
+        "SELECT symbol, SUM(remaining_cost_cents) AS cost FROM trade_lot WHERE account_id = ? AND remaining_quantity > 0 GROUP BY symbol",
+        RowMapper { rs, _ -> rs.getString("symbol") to rs.getLong("cost") },
+        accountId,
+    ).toMap()
+
     // 분봉 종가를 쓰되 일봉보다 이른 날짜면 일봉 종가를 쓴다. 둘 다 없는 종목은 빠진다
     fun findLatestPrices(symbols: Collection<String>): Map<String, LatestPrice> {
         val daily = findLatestDailyCloses(symbols)
@@ -65,8 +72,9 @@ class TradingReportJdbcRepository(
     private fun findLatestDailyCloses(symbols: Collection<String>): Map<String, DailyClose> {
         if (symbols.isEmpty()) return emptyMap()
         return jdbc.query(
-            "SELECT DISTINCT ON (symbol) symbol, close_raw, session_date FROM stock_daily WHERE symbol = ANY (?) AND feed = 'sip' " +
-                "ORDER BY symbol, session_date DESC, id DESC",
+            "SELECT s.symbol, d.close_raw, d.session_date FROM unnest(?::varchar[]) AS s(symbol) " +
+                "CROSS JOIN LATERAL (SELECT t.close_raw, t.session_date FROM stock_daily t " +
+                "WHERE t.symbol = s.symbol AND t.feed = 'sip' ORDER BY t.session_date DESC, t.id DESC LIMIT 1) d",
             PreparedStatementSetter { it.setArray(1, it.connection.createArrayOf("varchar", symbols.toTypedArray())) },
             RowMapper { rs, _ ->
                 rs.getString("symbol") to DailyClose(rs.getBigDecimal("close_raw"), rs.getObject("session_date", LocalDate::class.java))

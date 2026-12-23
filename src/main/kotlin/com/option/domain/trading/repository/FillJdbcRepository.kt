@@ -379,6 +379,15 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
     fun isHalted(symbol: String): Boolean =
         jdbc.queryForList("SELECT 1 FROM trading_symbol_halt WHERE symbol = ? AND released_at IS NULL", symbol).isNotEmpty()
 
+    fun findHalted(symbols: Collection<String>): Set<String> {
+        if (symbols.isEmpty()) return emptySet()
+        return jdbc.query(
+            "SELECT symbol FROM trading_symbol_halt WHERE symbol = ANY (?) AND released_at IS NULL",
+            PreparedStatementSetter { it.setArray(1, it.connection.createArrayOf("varchar", symbols.toTypedArray())) },
+            RowMapper { rs, _ -> rs.getString("symbol") },
+        ).toSet()
+    }
+
     fun releasePositions(quantities: Map<PositionKey, BigDecimal>) {
         jdbc.batchExactlyOne(
             "UPDATE trade_position SET reserved_quantity = reserved_quantity - ? WHERE account_id = ? AND symbol = ?",

@@ -1,13 +1,17 @@
 package com.option.domain.trading.service
 
 import com.option.domain.market.repository.MarketSessionRepository
+import com.option.domain.market.repository.MinuteBarJdbcRepository
 import com.option.domain.model.calculator.ta.Grade
 import com.option.domain.trading.dto.AccountResponse
 import com.option.domain.trading.dto.CreateAccountRequest
+import com.option.domain.trading.dto.MinuteBarPoint
+import com.option.domain.trading.dto.MinuteBarsResponse
 import com.option.domain.trading.dto.OrderAcceptOutcome
 import com.option.domain.trading.dto.OrderCommand
 import com.option.domain.trading.dto.OrderResponse
 import com.option.domain.trading.dto.PlaceOrderRequest
+import com.option.domain.trading.dto.PositionView
 import com.option.domain.trading.dto.QuoteResponse
 import com.option.domain.trading.dto.RequestHasher
 import com.option.domain.trading.dto.SignalGroupReport
@@ -26,6 +30,7 @@ import com.option.global.apiPayLoad.error.TradingErrorCode
 import com.option.global.apiPayLoad.exception.BusinessException
 import org.slf4j.LoggerFactory
 import org.springframework.dao.DataAccessResourceFailureException
+import org.springframework.data.domain.Limit
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Propagation
@@ -49,6 +54,7 @@ class TradingService(
     private val reports: TradingReportJdbcRepository,
     private val fills: FillJdbcRepository,
     private val properties: TradingProperties,
+    private val minuteBars: MinuteBarJdbcRepository,
 ) {
     private val logger = LoggerFactory.getLogger(javaClass)
 
@@ -61,8 +67,47 @@ class TradingService(
         return getAccount(accountId)
     }
 
-    fun getAccount(accountId: Long): AccountResponse =
-        repository.findAccountWithPositions(accountId) ?: throw BusinessException(TradingErrorCode.ACCOUNT_NOT_FOUND)
+    // 계좌·보유·lot·시세를 같은 시점으로 읽는다
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    fun getAccount(accountId: Long): AccountResponse {
+        val account = repository.findAccountWithPositions(accountId)
+            ?: throw BusinessException(TradingErrorCode.ACCOUNT_NOT_FOUND)
+        val costs = reports.findRemainingCosts(accountId)
+        val symbols = account.positions.map { it.symbol }
+        val halted = fills.findHalted(symbols)
+        // 분할 의심 종목은 수량과 시세의 기준이 달라 평가하지 않는다
+        val prices = reports.findLatestPrices(symbols - halted)
+        val positions = account.positions.map {
+            valued(it, costs[it.symbol] ?: 0, prices[it.symbol]?.price).copy(halted = it.symbol in halted)
+        }
+        val totalCost = positions.sumOf { it.remainingCostCents }
+        // 시세 없는 종목을 0원으로 더하지 않는다
+        val totalValue = if (positions.all { it.marketValueCents != null }) positions.sumOf { it.marketValueCents!! } else null
+        return account.copy(
+            positions = positions,
+            totalCostCents = totalCost,
+            totalMarketValueCents = totalValue,
+            totalUnrealizedPnlCents = totalValue?.let { it - totalCost },
+            totalEquityCents = totalValue?.let { account.cashAvailableCents + account.cashReservedCents + it },
+        )
+    }
+
+    private fun valued(position: PositionView, costCents: Long, price: BigDecimal?): PositionView {
+        val value = price?.let { marketValueCents(position.quantity, it) }
+        val pnl = value?.let { it - costCents }
+        return position.copy(
+            remainingCostCents = costCents,
+            avgCostPrice = if (position.quantity.signum() > 0) {
+                BigDecimal.valueOf(costCents, 2).divide(position.quantity, 6, RoundingMode.HALF_UP)
+            } else {
+                null
+            },
+            currentPrice = price,
+            marketValueCents = value,
+            unrealizedPnlCents = pnl,
+            returnRate = pnl?.let { returnRate(it, costCents) },
+        )
+    }
 
     // 접수를 기다리는 동안 DB 커넥션을 잡지 않는다. 트랜잭션은 intake가 연다
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
@@ -124,7 +169,8 @@ class TradingService(
     fun getSignalReport(accountId: Long): SignalReportResponse {
         if (!reports.existsAccount(accountId)) throw BusinessException(TradingErrorCode.ACCOUNT_NOT_FOUND)
         val lots = reports.findLots(accountId)
-        val prices = reports.findLatestPrices(lots.filter { it.remainingQuantity.signum() > 0 }.map { it.symbol }.distinct())
+        val held = lots.filter { it.remainingQuantity.signum() > 0 }.map { it.symbol }.distinct()
+        val prices = reports.findLatestPrices(held - fills.findHalted(held))
         val sells = reports.findSellStats(accountId).associateBy { it.signal }
 
         val groups = SignalType.entries.map { signal ->
@@ -185,14 +231,29 @@ class TradingService(
         )
     }
 
+    // 최근 days거래일의 분봉. 거래일 자료가 없으면 달력 기준 days일
+    fun getMinuteBars(symbol: String, days: Int): MinuteBarsResponse {
+        val ticker = symbol.uppercase()
+        val window = days.coerceIn(1, properties.minuteBar.retentionDays)
+        // 수집이 지연된 만큼 늦춰 센다. 아니면 개장 직후 봉이 없는 오늘을 거래일로 센다
+        val asOf = clock.instant().truncatedTo(ChronoUnit.MINUTES).minus(properties.minuteBar.delayMinutes, ChronoUnit.MINUTES)
+        val from = marketSessions.findByOpenAtLessThanEqualOrderBySessionDateDesc(asOf, Limit.of(window)).lastOrNull()?.openAt
+            ?: asOf.minus(window.toLong(), ChronoUnit.DAYS)
+        val bars = minuteBars.findBars(ticker, from)
+            .map { MinuteBarPoint(it.barAt, it.openPrice, it.highPrice, it.lowPrice, it.closePrice, it.volume) }
+        return MinuteBarsResponse(ticker, window, bars)
+    }
+
     private fun eligibleFrom(acceptedAt: Instant): Instant = acceptedAt.truncatedTo(ChronoUnit.MINUTES).plusSeconds(60)
 
     // 가격을 모르면 평가손익은 0이다
     private fun unrealizedCents(lot: ReportLot, price: BigDecimal?): Long {
         if (price == null || lot.remainingQuantity.signum() == 0) return 0
-        val value = lot.remainingQuantity.multiply(price).movePointRight(2).setScale(0, RoundingMode.HALF_UP).longValueExact()
-        return value - lot.remainingCostCents
+        return marketValueCents(lot.remainingQuantity, price) - lot.remainingCostCents
     }
+
+    private fun marketValueCents(quantity: BigDecimal, price: BigDecimal): Long =
+        quantity.multiply(price).movePointRight(2).setScale(0, RoundingMode.HALF_UP).longValueExact()
 
     private fun returnRate(pnlCents: Long, costCents: Long): Double? =
         if (costCents == 0L) null else pnlCents.toDouble() / costCents

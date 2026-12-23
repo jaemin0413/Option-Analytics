@@ -250,7 +250,7 @@ class TradingSignalReportIntegrationTest : TradingTestSupport() {
         val failing = mock<TradingJdbcRepository> {
             on { findOrder(any(), any()) } doAnswer { throw CannotGetJdbcConnectionException("down") }
         }
-        val service = TradingService(failing, mock(), sessions, Clock.systemUTC(), emptyCache(), mock(), mock(), TradingProperties())
+        val service = TradingService(failing, mock(), sessions, Clock.systemUTC(), emptyCache(), mock(), mock(), TradingProperties(), mock())
 
         assertThatThrownBy { service.placeOrder(1, PlaceOrderRequest(UUID.randomUUID(), "ZZZ", OrderSide.BUY, 100, null)) }
             .isInstanceOfSatisfying(BusinessException::class.java) { assertThat(it.errorCode.code).isEqualTo("T009") }

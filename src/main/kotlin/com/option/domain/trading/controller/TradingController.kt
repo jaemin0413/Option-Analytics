@@ -2,6 +2,7 @@ package com.option.domain.trading.controller
 
 import com.option.domain.trading.dto.AccountResponse
 import com.option.domain.trading.dto.CreateAccountRequest
+import com.option.domain.trading.dto.MinuteBarsResponse
 import com.option.domain.trading.dto.OrderAcceptOutcome.Result
 import com.option.domain.trading.dto.OrderResponse
 import com.option.domain.trading.dto.PlaceOrderRequest
@@ -43,7 +44,8 @@ class TradingController(
     fun createAccount(@UserId userId: Long, @Valid @RequestBody request: CreateAccountRequest): ApiResponse<AccountResponse> =
         ApiResponse.ok(tradingService.createAccount(userId, request))
 
-    @Operation(summary = "계좌 조회", description = "현금과 보유 종목")
+    @Operation(summary = "계좌 조회", description = "현금, 보유 종목별 원가·평가 금액·손익, 계좌 자산 합계. " +
+        "분할 의심으로 정지한 종목은 halted=true이고 평가값과 계좌 평가 합계가 null")
     @GetMapping("/account")
     fun getAccount(@UserId userId: Long): ApiResponse<AccountResponse> = ApiResponse.ok(tradingService.getAccount(userId))
 
@@ -81,7 +83,8 @@ class TradingController(
     @Operation(
         summary = "시그널 리포트",
         description = "등급을 따른 매매와 거스른 매매의 수익 비교. " +
-            "avgForwardReturn5d는 매도 체결일이 아니라 주문에 적용된 발표의 기준일부터 5거래일 수익률",
+            "avgForwardReturn5d는 매도 체결일이 아니라 주문에 적용된 발표의 기준일부터 5거래일 수익률. " +
+            "분할 의심으로 정지한 종목의 평가손익은 0",
     )
     @GetMapping("/signal-report")
     fun getSignalReport(@UserId userId: Long): ApiResponse<SignalReportResponse> =
@@ -90,7 +93,25 @@ class TradingController(
     @Operation(summary = "지연 시세", description = "주문 화면용 15분 지연 가격, 등급, 체결 예정 시각")
     @GetMapping("/quotes/{symbol}")
     fun getQuote(@UserId userId: Long, @PathVariable symbol: String): ApiResponse<QuoteResponse> {
-        if (!symbol.matches(Regex(SYMBOL_PATTERN))) throw BusinessException(CommonErrorCode.INVALID_REQUEST)
+        requireSymbol(symbol)
         return ApiResponse.ok(tradingService.getQuote(symbol))
+    }
+
+    @Operation(
+        summary = "분봉 조회",
+        description = "15분 지연 1분봉 OHLCV를 오래된 봉부터. days는 최근 거래일 수이며 1에서 보관 일수 사이로 맞춥니다.",
+    )
+    @GetMapping("/quotes/{symbol}/bars")
+    fun getMinuteBars(
+        @UserId userId: Long,
+        @PathVariable symbol: String,
+        @RequestParam(defaultValue = "5") days: Int,
+    ): ApiResponse<MinuteBarsResponse> {
+        requireSymbol(symbol)
+        return ApiResponse.ok(tradingService.getMinuteBars(symbol, days))
+    }
+
+    private fun requireSymbol(symbol: String) {
+        if (!symbol.matches(Regex(SYMBOL_PATTERN))) throw BusinessException(CommonErrorCode.INVALID_REQUEST)
     }
 }

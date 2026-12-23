@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.option.domain.market.entity.MarketSession
 import com.option.domain.market.repository.MarketSessionRepository
+import com.option.domain.market.repository.MinuteBarJdbcRepository
+import com.option.domain.market.repository.MinuteBarRow
 import com.option.domain.trading.dto.CreateAccountRequest
 import com.option.domain.trading.dto.OrderCommand
 import com.option.domain.trading.intake.OrderIntake
@@ -30,10 +32,12 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.async
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
+import java.math.BigDecimal
 import java.time.Clock
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
+import java.time.temporal.ChronoUnit
 import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
@@ -55,6 +59,7 @@ class TradingControllerIntegrationTest : TradingTestSupport() {
     @Autowired lateinit var symbolCache: TradingSymbolCache
     @Autowired lateinit var reports: TradingReportJdbcRepository
     @Autowired lateinit var fills: FillJdbcRepository
+    @Autowired lateinit var minuteBars: MinuteBarJdbcRepository
 
     private val later = T0.plusSeconds(3600)
 
@@ -328,7 +333,7 @@ class TradingControllerIntegrationTest : TradingTestSupport() {
     private fun cancelAt(command: OrderCommand, at: Instant) = inTx {
         val service = TradingService(
             repository, orderIntake, sessions, Clock.fixed(at, ZoneOffset.UTC),
-            symbolCache, reports, fills, TradingProperties(),
+            symbolCache, reports, fills, TradingProperties(), minuteBars,
         )
         service.cancelOrder(command.accountId, command.clientOrderId)
     }
@@ -402,5 +407,140 @@ class TradingControllerIntegrationTest : TradingTestSupport() {
         assertThat(held.positions.map { listOf(it.symbol, it.quantity.toString(), it.reservedQuantity.toString()) })
             .containsExactly(listOf("AAA", "1.000000", "0.000000"), listOf("BBB", "0.500000", "0.250000"))
         assertThatThrownBy { tradingService.getAccount(9) }.hasMessage("모의투자 계좌가 없습니다.")
+    }
+
+    private fun minuteBar(at: Instant) = MinuteBarRow(
+        "AAA", at, BigDecimal("10"), BigDecimal("12.5"), BigDecimal("9.25"), BigDecimal("11"), 700,
+    )
+
+    private fun barsOf(query: String = "", symbol: String = "AAA"): JsonNode =
+        send(1, get("/api/trading/quotes/$symbol/bars$query")).tree()["data"]
+
+    private fun JsonNode.times() = this["bars"].map { Instant.parse(it["barAt"].asText()) }
+
+    @Test
+    fun `분봉은 최근 거래일 수만큼 오래된 봉부터 준다`() {
+        val now = Instant.now().truncatedTo(ChronoUnit.SECONDS)
+        fun daysAgo(days: Long) = now.minus(days, ChronoUnit.DAYS)
+        // 거래일 사이의 빈 날은 휴장이다. 아직 개장하지 않은 거래일은 세지 않는다
+        val opens = listOf(20L, 17, 14, 11, 10, 7, 4).map(::daysAgo)
+        (opens + daysAgo(-1)).forEach { session(it, it.plusSeconds(3600)) }
+        val times = opens.map { it.plusSeconds(60) }
+        minuteBars.insertAll(times.reversed().map(::minuteBar))
+
+        val two = barsOf("?days=2", "aaa")
+        assertThat(two["symbol"].asText()).isEqualTo("AAA")
+        assertThat(two["days"].asInt()).isEqualTo(2)
+        assertThat(two.times()).containsExactlyElementsOf(times.takeLast(2))
+        val first = two["bars"][0]
+        assertThat(listOf("open", "high", "low", "close", "volume").map { first[it].asDouble() })
+            .containsExactly(10.0, 12.5, 9.25, 11.0, 700.0)
+        listOf("" to 5, "?days=100" to 5, "?days=0" to 1, "?days=-3" to 1).forEach { (query, days) ->
+            val data = barsOf(query)
+            assertThat(data["days"].asInt()).`as`(query).isEqualTo(days)
+            assertThat(data.times()).`as`(query).containsExactlyElementsOf(times.takeLast(days))
+        }
+        assertThat(barsOf(symbol = "BBB")["bars"]).isEmpty()
+
+        assertThat(send(null, get("/api/trading/quotes/AAA/bars")).status).isEqualTo(401)
+        listOf("A_B", "A".repeat(17)).forEach {
+            assertThat(send(1, get("/api/trading/quotes/$it/bars")).status).`as`(it).isEqualTo(400)
+        }
+    }
+
+    @Test
+    fun `거래일 자료가 없으면 분봉은 달력 기준 최근 일수만큼 준다`() {
+        val now = Instant.now().truncatedTo(ChronoUnit.SECONDS)
+        val recent = now.minus(12, ChronoUnit.HOURS)
+        minuteBars.insertAll(listOf(minuteBar(now.minus(36, ChronoUnit.HOURS)), minuteBar(recent)))
+
+        assertThat(barsOf("?days=1").times()).containsExactly(recent)
+    }
+
+    @Test
+    fun `개장 직후 첫 봉이 오기 전에는 직전 거래일 분봉을 준다`() {
+        val now = Instant.now().truncatedTo(ChronoUnit.SECONDS)
+        val today = LocalDate.ofInstant(now, ZoneOffset.UTC)
+        val previousOpen = now.minus(1, ChronoUnit.DAYS)
+        val open = now.minus(5, ChronoUnit.MINUTES)
+        // 자정 직후에 돌려도 거래일이 겹치지 않게 날짜를 직접 준다
+        sessions.save(MarketSession(today.minusDays(1), previousOpen, previousOpen.plusSeconds(3600)))
+        sessions.save(MarketSession(today, open, open.plusSeconds(3600)))
+        val previousBar = previousOpen.plusSeconds(60)
+        minuteBars.insertAll(listOf(minuteBar(previousBar)))
+
+        assertThat(barsOf("?days=1").times()).containsExactly(previousBar)
+    }
+
+    private fun accountData(userId: Long) = send(userId, get("/api/trading/account")).tree()["data"]
+
+    private fun JsonNode.totals() =
+        listOf("totalCostCents", "totalMarketValueCents", "totalUnrealizedPnlCents", "totalEquityCents")
+            .map { this[it].let { node -> if (node.isNull) null else node.asLong() } }
+
+    @Test
+    fun `계좌 조회는 남은 lot 원가와 최신 시세로 평가한다`() {
+        val user = signUp()
+        val opened = send(user, json("/api/trading/account", """{"initialCashCents":100000}""")).tree()["data"]
+        assertThat(opened.totals()).containsExactly(0L, 0L, 0L, 100_000L)
+        assertThat(accountData(user).totals()).containsExactly(0L, 0L, 0L, 100_000L)
+
+        fun fillAt(at: Instant, symbol: String, price: String) {
+            bar(symbol, at.plusSeconds(60), price)
+            engine.fill(at.plusSeconds(600))
+        }
+        accept(buy(user, 1_000, "AAA"), buy(user, 1_000, "BBB"))
+        bar("BBB", T0.plusSeconds(60), "20")
+        fillAt(T0, "AAA", "10")
+        val t1 = T0.plusSeconds(1800)
+        accept(buy(user, 1_000, "AAA", t1))
+        fillAt(t1, "AAA", "20")
+        val t2 = T0.plusSeconds(3600)
+        // 먼저 산 lot(1주, 1000센트)을 다 팔고 다음 lot(0.5주, 1000센트)의 절반을 판다
+        accept(sell(user, "1.25", "AAA", t2))
+        fillAt(t2, "AAA", "12")
+        bar("AAA", t2.plusSeconds(120), "14")
+        jdbc.update("DELETE FROM minute_bar WHERE symbol = 'BBB'")
+
+        val missing = accountData(user)
+        val (aaa, bbb) = missing["positions"].toList()
+        assertThat(aaa["remainingCostCents"].asLong()).isEqualTo(500)
+        assertThat(aaa["avgCostPrice"].asDouble()).isEqualTo(20.0)
+        assertThat(aaa["currentPrice"].asDouble()).isEqualTo(14.0)
+        assertThat(aaa["marketValueCents"].asLong()).isEqualTo(350)
+        assertThat(aaa["unrealizedPnlCents"].asLong()).isEqualTo(-150)
+        assertThat(aaa["returnRate"].asDouble()).isEqualTo(-0.3)
+        assertThat(bbb["remainingCostCents"].asLong()).isEqualTo(1_000)
+        assertThat(bbb["avgCostPrice"].asDouble()).isEqualTo(20.0)
+        listOf("currentPrice", "marketValueCents", "unrealizedPnlCents", "returnRate")
+            .forEach { assertThat(bbb[it].isNull).`as`(it).isTrue() }
+        assertThat(missing.totals()).containsExactly(1_500L, null, null, null)
+
+        bar("BBB", t2.plusSeconds(120), "30")
+        assertThat(accountData(user).totals()).containsExactly(1_500L, 1_850L, 350L, 100_350L)
+
+        jdbc.update(
+            "INSERT INTO trading_symbol_halt (symbol, reason, detected_at, detected_date) VALUES ('AAA', 'SPLIT_SUSPECTED', now(), '2026-12-22')",
+        )
+        val halted = accountData(user)
+        val (stopped, running) = halted["positions"].toList()
+        assertThat(stopped["halted"].asBoolean()).isTrue()
+        assertThat(stopped["remainingCostCents"].asLong()).isEqualTo(500)
+        listOf("currentPrice", "marketValueCents", "unrealizedPnlCents", "returnRate")
+            .forEach { assertThat(stopped[it].isNull).`as`(it).isTrue() }
+        assertThat(running["halted"].asBoolean()).isFalse()
+        assertThat(running["marketValueCents"].asLong()).isEqualTo(1_500)
+        assertThat(halted.totals()).containsExactly(1_500L, null, null, null)
+        val report = send(user, get("/api/trading/signal-report")).tree()["data"]
+        assertThat(report["summary"]["unrealizedPnlCents"].asLong()).isEqualTo(500)
+
+        fills.releaseHalt("AAA")
+        assertThat(accountData(user).totals()).containsExactly(1_500L, 1_850L, 350L, 100_350L)
+        // 예약 현금도 자산에 들어간다
+        accept(buy(user, 1_000, "AAA", t2.plusSeconds(1800)))
+        val reserved = accountData(user)
+        assertThat(reserved["cashReservedCents"].asLong()).isEqualTo(1_000)
+        assertThat(reserved["totalEquityCents"].asLong()).isEqualTo(100_350)
+        assertReconciled()
     }
 }
