@@ -107,5 +107,13 @@ hit-rate:
   connection-wait: 5s
   calculation-timeout: 25s
 
+trading:
+  intake:
+    mode: direct
+    # 접수 트랜잭션 상한. 계좌 잠금을 무한히 기다리지 않는다
+    tx-timeout-seconds: 3
+  fill:
+    split-guard-ratio: 0.40
+
 universe:
   only: ${OPTION_UNIVERSE_ONLY:}

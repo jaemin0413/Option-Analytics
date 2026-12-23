@@ -17,6 +17,8 @@ interface InstrumentRepository : JpaRepository<Instrument, Long> {
 
 interface MarketSessionRepository : JpaRepository<MarketSession, LocalDate> {
     fun findFirstByOpenAtAfterOrderBySessionDate(now: java.time.Instant): MarketSession?
+
+    fun findFirstByCloseAtAfterOrderByOpenAt(eligibleFrom: java.time.Instant): MarketSession?
 }
 
 interface MacroDailyRepository : JpaRepository<MacroDaily, Long> {

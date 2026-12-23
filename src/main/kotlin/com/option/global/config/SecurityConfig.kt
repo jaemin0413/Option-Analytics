@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.option.global.apiPayLoad.error.AuthErrorCode
 import com.option.global.security.jwt.JwtAuthenticationFilter
 import com.option.global.security.jwt.JwtTokenProvider
+import jakarta.servlet.DispatcherType
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.http.HttpMethod
@@ -34,9 +35,12 @@ class SecurityConfig(
             .sessionManagement { it.sessionCreationPolicy(SessionCreationPolicy.STATELESS) }
             .authorizeHttpRequests {
                 it
+                    // 주문 접수의 비동기 응답 디스패치. 인증은 원래 요청에서 끝났다
+                    .dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()
                     .requestMatchers(*JwtAuthenticationFilter.PUBLIC_PATHS).permitAll()
                     .requestMatchers("/actuator/**", "/swagger-ui/**", "/swagger-ui.html", "/v3/api-docs/**").permitAll()
                     .requestMatchers(HttpMethod.GET, "/api/journals/**").authenticated()
+                    .requestMatchers("/api/trading/**").authenticated()
                     .requestMatchers(HttpMethod.GET, "/api/**").permitAll()
                     .anyRequest().authenticated()
             }

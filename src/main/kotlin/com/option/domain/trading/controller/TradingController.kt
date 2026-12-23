@@ -1,0 +1,76 @@
+package com.option.domain.trading.controller
+
+import com.option.domain.trading.dto.AccountResponse
+import com.option.domain.trading.dto.CreateAccountRequest
+import com.option.domain.trading.dto.OrderAcceptOutcome.Result
+import com.option.domain.trading.dto.OrderResponse
+import com.option.domain.trading.dto.PlaceOrderRequest
+import com.option.domain.trading.service.TradingService
+import com.option.global.apiPayLoad.error.TradingErrorCode
+import com.option.global.apiPayLoad.exception.BusinessException
+import com.option.global.apiPayLoad.response.ApiResponse
+import com.option.global.security.annotation.UserId
+import io.swagger.v3.oas.annotations.Operation
+import io.swagger.v3.oas.annotations.tags.Tag
+import jakarta.validation.Valid
+import org.springframework.http.HttpStatus
+import org.springframework.http.ResponseEntity
+import org.springframework.web.bind.annotation.DeleteMapping
+import org.springframework.web.bind.annotation.GetMapping
+import org.springframework.web.bind.annotation.PathVariable
+import org.springframework.web.bind.annotation.PostMapping
+import org.springframework.web.bind.annotation.RequestBody
+import org.springframework.web.bind.annotation.RequestMapping
+import org.springframework.web.bind.annotation.RequestParam
+import org.springframework.web.bind.annotation.ResponseStatus
+import org.springframework.web.bind.annotation.RestController
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+
+@Tag(name = "모의투자", description = "계좌와 주문")
+@RestController
+@RequestMapping("/api/trading")
+class TradingController(
+    private val tradingService: TradingService,
+) {
+    @Operation(summary = "계좌 개설", description = "시작 현금(센트)을 정해 계좌를 만듭니다.")
+    @PostMapping("/account")
+    @ResponseStatus(HttpStatus.CREATED)
+    fun createAccount(@UserId userId: Long, @Valid @RequestBody request: CreateAccountRequest): ApiResponse<AccountResponse> =
+        ApiResponse.ok(tradingService.createAccount(userId, request))
+
+    @Operation(summary = "계좌 조회", description = "현금과 보유 종목")
+    @GetMapping("/account")
+    fun getAccount(@UserId userId: Long): ApiResponse<AccountResponse> = ApiResponse.ok(tradingService.getAccount(userId))
+
+    @Operation(summary = "주문 접수", description = "새 주문은 201, 같은 주문 ID 재시도는 200. 잔고 부족은 status REJECTED로 저장합니다.")
+    @PostMapping("/orders")
+    fun placeOrder(
+        @UserId userId: Long,
+        @Valid @RequestBody request: PlaceOrderRequest,
+    ): CompletableFuture<ResponseEntity<ApiResponse<OrderResponse>>> =
+        tradingService.placeOrder(userId, request).thenApply { outcome ->
+            val status = when (outcome.result) {
+                Result.CREATED -> HttpStatus.CREATED
+                Result.DUPLICATE -> HttpStatus.OK
+                Result.CONFLICT -> throw BusinessException(TradingErrorCode.IDEMPOTENCY_CONFLICT)
+                Result.ACCOUNT_NOT_FOUND -> throw BusinessException(TradingErrorCode.ACCOUNT_NOT_FOUND)
+            }
+            ResponseEntity.status(status).body(ApiResponse.ok(outcome.order!!.toResponse()))
+        }
+
+    @Operation(summary = "주문 목록", description = "최근 주문부터")
+    @GetMapping("/orders")
+    fun listOrders(@UserId userId: Long, @RequestParam(defaultValue = "50") limit: Int): ApiResponse<List<OrderResponse>> =
+        ApiResponse.ok(tradingService.listOrders(userId, limit))
+
+    @Operation(summary = "주문 조회")
+    @GetMapping("/orders/{clientOrderId}")
+    fun getOrder(@UserId userId: Long, @PathVariable clientOrderId: UUID): ApiResponse<OrderResponse> =
+        ApiResponse.ok(tradingService.getOrder(userId, clientOrderId))
+
+    @Operation(summary = "주문 취소", description = "장중에는 체결 가능 시각 전, 장외에는 다음 개장 전까지")
+    @DeleteMapping("/orders/{clientOrderId}")
+    fun cancelOrder(@UserId userId: Long, @PathVariable clientOrderId: UUID): ApiResponse<OrderResponse> =
+        ApiResponse.ok(tradingService.cancelOrder(userId, clientOrderId))
+}
