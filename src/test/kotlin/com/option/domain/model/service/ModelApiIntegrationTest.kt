@@ -99,10 +99,12 @@ class ModelApiIntegrationTest : IntegrationTest() {
     private fun publish(session: LocalDate, status: PublicationStatus = PublicationStatus.PUBLISHED): Long =
         publications.save(Publication(sessionDate = session, modelVersion = "composite-v1", status = status, publishedAt = Instant.EPOCH)).publicationId!!
 
-    private fun row(publicationId: Long, symbol: String, grade: Grade, score: Double, values: Map<String, Double?> = emptyMap()) = TaScore(
+    private fun row(publicationId: Long, symbol: String, grade: Grade, score: Double, values: Map<String, Double?> = emptyMap(),
+        trend: Double? = 0.6, split: Boolean = false,
+    ) = TaScore(
         publicationId = publicationId, symbol = symbol, score = score, rawScore = score, factor = 1.0, grade = grade,
-        validCount = 8, upCount = 3, neutralCount = 4, downCount = 1, split = false, rulesVersion = TaRules.RULES_VERSION, calibVersion = "calib-v1",
-        trend = 0.6, momentum = 0.1667, volatility = 0.0, volume = 0.25, levels = 0.0, positioning = null, options = 0.0, market = 0.0,
+        validCount = 8, upCount = 3, neutralCount = 4, downCount = 1, split = split, rulesVersion = TaRules.RULES_VERSION, calibVersion = "calib-v1",
+        trend = trend, momentum = 0.1667, volatility = 0.0, volume = 0.25, levels = 0.0, positioning = null, options = 0.0, market = 0.0,
         events = listOf(EventType.JOBS), wallPublicationId = null, wallPut = null, wallCall = null,
         votes = emptyMap(), values = values, extras = emptyMap(),
     )
@@ -110,6 +112,10 @@ class ModelApiIntegrationTest : IntegrationTest() {
     private fun bar(symbol: String, day: LocalDate, close: Double, volume: Long) = StockDaily(
         symbol = symbol, sessionDate = day, feed = Feeds.SIP, openPrice = close * 0.995, highPrice = close * 1.01, lowPrice = close * 0.985,
         closeRaw = close, closeAdj = close, volume = volume, tradeCount = null, vwap = null, volumeAdj = volume, receivedAt = Instant.EPOCH,
+    )
+
+    private fun metric(publicationId: Long, symbol: String, baseClose: Double) = TickerDailyMetric(
+        publicationId = publicationId, symbol = symbol, baseSession = base, targetSession = days[421], weekTargetSession = days[424], baseClose = baseClose,
     )
 
     private fun data(path: String): JsonNode =
@@ -137,7 +143,7 @@ class ModelApiIntegrationTest : IntegrationTest() {
     @Test
     fun `공개 발표가 없으면 오늘 시장 종목 차트 목록이 404 M001이고 검색은 된다`() {
         publish(base, PublicationStatus.BACKFILL)
-        listOf("/api/dashboard", "/api/tickers/AAA", "/api/tickers/AAA/chart", "/api/tickers").forEach { notFound(it, "M001") }
+        listOf("/api/dashboard", "/api/tickers/AAA", "/api/tickers/AAA/chart", "/api/tickers", "/api/tickers/screener").forEach { notFound(it, "M001") }
         assertThat(data("/api/tickers?q=a").map { it["symbol"].asText() }).containsExactly("AAA")
     }
 
@@ -463,6 +469,136 @@ class ModelApiIntegrationTest : IntegrationTest() {
         assertThat(keys(all[0])).containsExactlyInAnyOrder("symbol", "name", "group")
         assertThat(all[2]["group"].asText()).isEqualTo("INDEX_ETF")
         assertThat(data("/api/tickers?q=c").map { it["symbol"].asText() }).containsExactly("CCC")
+    }
+
+    @Test
+    fun `종목 찾기는 계약 모양이고 점수 순이며 직전 판단과 가격을 함께 준다`() {
+        val before = publish(prior)
+        publish(prior, PublicationStatus.BACKFILL)
+        val today = publish(base)
+        taScores.insertAll(listOf(row(before, "AAA", Grade.NEUTRAL, 0.5, trend = -0.4), row(before, "BBB", Grade.UP, 9.0)))
+        taScores.insertAll(
+            listOf(row(today, "CCC", Grade.UP, 7.0, split = true), row(today, "BBB", Grade.UP, 7.0), row(today, "AAA", Grade.STRONG_UP, 20.0), row(today, "DDD", Grade.DOWN, -8.0)),
+        )
+        // AAA는 분할 뒤처럼 원종가 880, 수정 종가 440. DDD는 지표 행 없음
+        metrics.saveAll(listOf(metric(today, "AAA", 880.0), metric(today, "CCC", 30.0)))
+        // AAA는 25일치에 같은 날 중복 행과 기준일 뒤 봉, BBB는 기준일 봉 없음, CCC는 봉 하나, DDD는 봉 없음
+        stockBars.insertAll((396..420).map { bar("AAA", days[it], it.toDouble(), 1) })
+        stockBars.insertAll(listOf(bar("AAA", base, 440.0, 1), bar("AAA", days[421], 999.0, 1)))
+        stockBars.insertAll(listOf(bar("BBB", days[418], 50.0, 1), bar("BBB", prior, 51.0, 1), bar("CCC", base, 30.0, 1)))
+
+        val screener = data("/api/tickers/screener")
+
+        assertThat(keys(screener)).containsExactlyInAnyOrder("publication", "changesSince", "items")
+        assertThat(screener["publication"]["baseSession"].asText()).isEqualTo(base.toString())
+        assertThat(screener["changesSince"].asText()).isEqualTo(prior.toString())
+        val items = screener["items"]
+        assertThat(items.map { it["symbol"].asText() }).containsExactly("AAA", "BBB", "CCC", "DDD")
+        val (aaa, bbb, ccc, ddd) = items.toList()
+        assertThat(keys(aaa)).containsExactlyInAnyOrder(
+            "symbol", "name", "group", "grade", "score", "split", "close", "changePercent", "recentCloses", "categories", "prior",
+        )
+        assertThat(aaa["name"].asText()).isEqualTo("AAA Inc.")
+        assertThat(aaa["grade"].asText()).isEqualTo("STRONG_UP")
+        assertThat(aaa["categories"].map { it["id"].asText() }).containsExactlyElementsOf(TaRules.CATEGORIES)
+        assertThat(aaa["categories"][0]["value"].asDouble()).isEqualTo(0.6)
+        assertThat(aaa["categories"][5]["value"].isNull).isTrue()
+
+        assertThat(keys(aaa["prior"])).containsExactlyInAnyOrder("grade", "score", "categories")
+        assertThat(aaa["prior"]["grade"].asText()).isEqualTo("NEUTRAL")
+        assertThat(aaa["prior"]["score"].asDouble()).isEqualTo(0.5)
+        assertThat(aaa["prior"]["categories"][0]["value"].asDouble()).isEqualTo(-0.4)
+        assertThat(aaa["split"].asBoolean()).isFalse()
+        assertThat(ccc["split"].asBoolean()).isTrue()
+        assertThat(ccc["prior"].isNull).isTrue()
+
+        assertThat(aaa["recentCloses"].map { it.asDouble() }).containsExactlyElementsOf((401..419).map { it.toDouble() } + 440.0)
+        assertThat(aaa["close"].asDouble()).isEqualTo(880.0)
+        assertThat(data("/api/tickers/AAA")["analysis"]["close"].asDouble()).isEqualTo(880.0)
+        assertThat(aaa["changePercent"].asDouble()).isCloseTo((440.0 - 419.0) / 419.0 * 100, within(1e-9))
+        assertThat(bbb["close"].isNull).isTrue()
+        assertThat(bbb["changePercent"].isNull).isTrue()
+        assertThat(bbb["recentCloses"].map { it.asDouble() }).containsExactly(50.0, 51.0)
+        assertThat(ccc["close"].asDouble()).isEqualTo(30.0)
+        assertThat(ccc["changePercent"].isNull).isTrue()
+        assertThat(ddd["close"].isNull).isTrue()
+        assertThat(ddd["recentCloses"]).isEmpty()
+    }
+
+    @Test
+    fun `종목 찾기의 등락률은 직전 거래일 봉이 있을 때만 주고 휴장일은 건너뛴다`() {
+        taScores.insertAll(listOf(row(publish(base), "AAA", Grade.UP, 7.0)))
+        stockBars.insertAll(listOf(bar("AAA", days[418], 100.0, 1), bar("AAA", base, 110.0, 1)))
+
+        val missing = data("/api/tickers/screener")["items"][0]
+        assertThat(missing["changePercent"].isNull).isTrue()
+        assertThat(missing["recentCloses"].map { it.asDouble() }).containsExactly(100.0, 110.0)
+
+        sessions.deleteById(prior)
+        assertThat(data("/api/tickers/screener")["items"][0]["changePercent"].asDouble()).isCloseTo(10.0, within(1e-9))
+    }
+
+    @Test
+    fun `종목 찾기는 0 이하나 유한하지 않은 수정 종가를 없는 봉으로 본다`() {
+        // 심볼마다 (직전 거래일 종가, 기준일 종가)
+        val closes = mapOf(
+            "AAA" to (100.0 to 0.0), "BBB" to (100.0 to Double.NaN),
+            "CCC" to (0.0 to 100.0), "DDD" to (-5.0 to 100.0), "SPY" to (Double.POSITIVE_INFINITY to 100.0),
+        )
+        val today = publish(base)
+        taScores.insertAll(closes.keys.map { row(today, it, Grade.UP, 7.0) })
+        stockBars.insertAll(
+            closes.flatMap { (symbol, pair) -> listOf(bar(symbol, days[418], 90.0, 1), bar(symbol, prior, pair.first, 1), bar(symbol, base, pair.second, 1)) },
+        )
+
+        val items = data("/api/tickers/screener")["items"].associateBy { it["symbol"].asText() }
+
+        assertThat(items.keys).isEqualTo(closes.keys)
+        items.values.forEach { assertThat(it["changePercent"].isNull).isTrue() }
+        val recent = items.mapValues { (_, item) -> item["recentCloses"].map { it.asDouble() } }
+        assertThat(recent).isEqualTo(
+            mapOf(
+                "AAA" to listOf(90.0, 100.0), "BBB" to listOf(90.0, 100.0),
+                "CCC" to listOf(90.0, 100.0), "DDD" to listOf(90.0, 100.0), "SPY" to listOf(90.0, 100.0),
+            ),
+        )
+    }
+
+    @Test
+    fun `같은 날 공개 발표가 둘이면 종목 찾기는 현재와 직전 모두 나중 발표를 쓴다`() {
+        val ids = listOf(prior, prior, base, base).map { publish(it) }
+        taScores.insertAll(ids.mapIndexed { i, id -> row(id, "AAA", Grade.UP, i + 1.0) })
+
+        val item = data("/api/tickers/screener")["items"].single()
+
+        assertThat(item["score"].asDouble()).isEqualTo(4.0)
+        assertThat(item["prior"]["score"].asDouble()).isEqualTo(2.0)
+    }
+
+    @Test
+    fun `직전 공개 발표가 없으면 종목 찾기의 변화 기준일과 직전 판단이 null이다`() {
+        taScores.insertAll(listOf(row(publish(base), "AAA", Grade.UP, 7.0)))
+        val screener = data("/api/tickers/screener")
+        assertThat(screener["changesSince"].isNull).isTrue()
+        assertThat(screener["items"][0]["prior"].isNull).isTrue()
+    }
+
+    @Test
+    fun `이름이 비어 저장된 기타 ETF도 응답에는 한글 이름이 나간다`() {
+        val symbols = listOf("GLD", "SOXX", "DRAM")
+        instruments.saveAll(symbols.map { Instrument(symbol = it, name = null, symbolGroup = SymbolGroup.OTHER_ETF, inSp500 = false, asOfDate = null) })
+        val before = publish(prior)
+        val today = publish(base)
+        taScores.insertAll(listOf(row(before, "SOXX", Grade.NEUTRAL, 1.0)))
+        taScores.insertAll(symbols.map { row(today, it, Grade.UP, 7.0) })
+        val names = mapOf("GLD" to "금 ETF", "SOXX" to "아이셰어즈 반도체 ETF", "DRAM" to "라운드힐 메모리 반도체 ETF")
+
+        fun named(list: JsonNode) = list.associate { it["symbol"].asText() to it["name"].asText() }
+        assertThat(named(data("/api/tickers/screener")["items"])).isEqualTo(names)
+        assertThat(named(data("/api/tickers"))).isEqualTo(names)
+        assertThat(named(data("/api/tickers?q=soxx"))).containsValue(names["SOXX"])
+        assertThat(data("/api/tickers/SOXX")["analysis"]["name"].asText()).isEqualTo(names["SOXX"])
+        assertThat(named(data("/api/dashboard")["changes"])).isEqualTo(mapOf("SOXX" to names["SOXX"]))
     }
 
     private fun option(strike: Double, type: OptionType, expiry: LocalDate, oi: Long?, session: LocalDate = base): OptionDaily {

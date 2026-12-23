@@ -439,7 +439,7 @@ class PublishService(
     // 마지막 공개 발표의 지표와 그날 봉. 바로 전 거래일 발표가 아니어도 된다
     private fun priorPublication(base: LocalDate, symbols: List<String>): PriorPublication? {
         val prior = publicationRepository
-            .findFirstBySessionDateLessThanAndStatusOrderBySessionDateDesc(base, PublicationStatus.PUBLISHED)
+            .findFirstBySessionDateLessThanAndStatusOrderBySessionDateDescPublicationIdDesc(base, PublicationStatus.PUBLISHED)
             ?: return null
         val id = prior.publicationId!!
         val metrics = tickerDailyMetricRepository.findByPublicationIdAndSymbolIn(id, symbols).associateBy { it.symbol }

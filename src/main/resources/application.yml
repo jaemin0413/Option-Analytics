@@ -45,6 +45,10 @@ spring:
       pool:
         size: 3
 
+server:
+  compression:
+    enabled: true
+
 management:
   server:
     # 메트릭용 포트

@@ -1,6 +1,7 @@
 package com.option.domain.model.dto.response
 
 import com.option.domain.market.entity.Instrument
+import com.option.domain.market.vo.EtfNames
 import com.option.domain.market.vo.SymbolGroup
 import com.option.domain.model.calculator.ta.Grade
 import com.option.domain.model.vo.HitRateMode
@@ -13,9 +14,35 @@ data class TickerItemResponse(
     val group: SymbolGroup,
 ) {
     companion object {
-        fun from(instrument: Instrument) = TickerItemResponse(instrument.symbol, instrument.name, instrument.symbolGroup)
+        fun from(instrument: Instrument) = TickerItemResponse(instrument.symbol, EtfNames.displayName(instrument), instrument.symbolGroup)
     }
 }
+
+data class ScreenerItemResponse(
+    val symbol: String,
+    val name: String?,
+    val group: SymbolGroup,
+    val grade: Grade,
+    val score: Double,
+    val split: Boolean,
+    @Schema(description = "발표 기준일 원종가. 종목 상세의 close와 같다. 없으면 null")
+    val close: Double?,
+    @Schema(description = "직전 거래일 대비 수정 종가 등락률, 퍼센트. 기준일이나 직전 거래일 봉이 없으면 null")
+    val changePercent: Double?,
+    @Schema(description = "기준일까지 최근 최대 20개 봉의 수정 종가, 날짜 오름차순. 분할·배당 뒤에는 close와 단위가 다를 수 있다")
+    val recentCloses: List<Double>,
+    val categories: List<CategoryResponse>,
+    @Schema(description = "직전 공개 발표의 판단(등급, 점수, 8개 범주). 직전 행이 없으면 null")
+    val prior: JudgedResponse?,
+)
+
+data class ScreenerResponse(
+    val publication: PublicationResponse,
+    @Schema(description = "등급 변화를 비교한 직전 공개 발표의 기준일. 없으면 null")
+    val changesSince: LocalDate?,
+    @Schema(description = "점수 높은 순, 같으면 심볼 순")
+    val items: List<ScreenerItemResponse>,
+)
 
 data class IndicatorResponse(
     val id: String,

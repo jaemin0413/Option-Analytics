@@ -5,15 +5,20 @@ import com.option.domain.market.repository.InstrumentRepository
 import com.option.domain.market.repository.OptionDailyRepository
 import com.option.domain.market.service.TradingCalendarService
 import com.option.domain.market.util.OccSymbol
+import com.option.domain.market.vo.EtfNames
 import com.option.domain.market.vo.Feeds
 import com.option.domain.market.vo.OptionType
 import com.option.domain.model.calculator.ta.TaRules
 import com.option.domain.model.dto.response.BarResponse
+import com.option.domain.model.dto.response.CategoryResponse
 import com.option.domain.model.dto.response.ChartResponse
 import com.option.domain.model.dto.response.CloudResponse
 import com.option.domain.model.dto.response.IndicatorResponse
+import com.option.domain.model.dto.response.JudgedResponse
 import com.option.domain.model.dto.response.OptionsResponse
 import com.option.domain.model.dto.response.PublicationResponse
+import com.option.domain.model.dto.response.ScreenerItemResponse
+import com.option.domain.model.dto.response.ScreenerResponse
 import com.option.domain.model.dto.response.StoredResponse
 import com.option.domain.model.dto.response.StrikeResponse
 import com.option.domain.model.dto.response.SummaryResponse
@@ -23,9 +28,11 @@ import com.option.domain.model.entity.Publication
 import com.option.domain.model.entity.TaScore
 import com.option.domain.model.entity.TickerDailyMetric
 import com.option.domain.model.repository.PublicationRepository
+import com.option.domain.model.repository.ScreenerQueryRepository
 import com.option.domain.model.repository.TaHistoryQueryRepository
 import com.option.domain.model.repository.TaScoreRepository
 import com.option.domain.model.repository.TickerDailyMetricRepository
+import com.option.domain.model.vo.PublicationStatus
 import com.option.global.apiPayLoad.error.ModelErrorCode
 import com.option.global.apiPayLoad.exception.BusinessException
 import org.springframework.stereotype.Service
@@ -35,7 +42,7 @@ import java.time.LocalDate
 import kotlin.math.abs
 import kotlin.math.max
 
-// 종목 상세, 차트, 종목 목록. 모두 마지막 공개 발표 기준이다
+// 종목 상세, 차트, 종목 목록, 종목 찾기. 모두 마지막 공개 발표 기준이다
 @Service
 @Transactional(readOnly = true)
 class TickerService(
@@ -43,6 +50,7 @@ class TickerService(
     private val taScoreRepository: TaScoreRepository,
     private val tickerDailyMetricRepository: TickerDailyMetricRepository,
     private val taHistoryQueryRepository: TaHistoryQueryRepository,
+    private val screenerQueryRepository: ScreenerQueryRepository,
     private val optionDailyRepository: OptionDailyRepository,
     private val instrumentRepository: InstrumentRepository,
     private val tradingCalendarService: TradingCalendarService,
@@ -122,6 +130,37 @@ class TickerService(
             .map(TickerItemResponse::from)
     }
 
+    // 종목 찾기. 마지막 공개 발표의 전체 종목을 가격, 직전 발표 판단과 함께 준다
+    fun getScreener(): ScreenerResponse {
+        val publication = latest()
+        val id = publication.publicationId!!
+        val base = publication.sessionDate
+        val prior = publicationRepository.findFirstBySessionDateLessThanAndStatusOrderBySessionDateDescPublicationIdDesc(base, PublicationStatus.PUBLISHED)
+        val calendar = tradingCalendarService.calendar()
+        val previousDay = calendar.prev(base)
+        val closes = screenerQueryRepository.findRecentCloses(id, base, RECENT_CLOSES)
+        val items = screenerQueryRepository.findRows(id, prior?.publicationId).map { row ->
+            val bars = closes[row.symbol].orEmpty()
+            // 기준일이나 직전 거래일 봉이 없으면 지난 등락이 오늘 값처럼 보이므로 등락률을 비운다
+            val current = bars.lastOrNull()?.takeIf { it.date == base }?.close
+            val previous = bars.getOrNull(bars.size - 2)?.takeIf { it.date == previousDay }?.close
+            ScreenerItemResponse(
+                symbol = row.symbol,
+                name = EtfNames.displayName(row.symbol, row.name),
+                group = row.group,
+                grade = row.current.grade,
+                score = row.current.score,
+                split = row.split,
+                close = row.close,
+                changePercent = if (current == null || previous == null) null else (current - previous) / previous * 100,
+                recentCloses = bars.map { it.close },
+                categories = CategoryResponse.of(row.current.categories),
+                prior = row.prior?.let { JudgedResponse(it.grade, it.score, CategoryResponse.of(it.categories)) },
+            )
+        }
+        return ScreenerResponse(PublicationResponse.of(publication, calendar), prior?.sessionDate, items)
+    }
+
     // 화면에 보이는 마지막 공개 발표. 없으면 M001
     private fun latest(): Publication =
         publicationRepository.findLatestVisible(clock.instant()) ?: throw BusinessException(ModelErrorCode.PUBLICATION_NOT_FOUND)
@@ -190,5 +229,8 @@ class TickerService(
     private companion object {
         // 1Y 버튼 분량
         const val CHART_BARS = 260
+
+        // 종목 찾기 스파크라인 분량
+        const val RECENT_CLOSES = 20
     }
 }
