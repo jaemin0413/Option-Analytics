@@ -2,6 +2,7 @@ package com.option.domain.trading.repository
 
 import com.option.domain.trading.vo.LedgerEventType
 import com.option.domain.trading.vo.OrderSide
+import com.option.domain.trading.vo.RejectReason
 import com.option.domain.trading.vo.SignalType
 import com.option.global.common.setInstant
 import com.option.global.common.setLongOrNull
@@ -21,6 +22,8 @@ data class FillableOrder(
     val side: OrderSide,
     val amountCents: Long?,
     val quantity: BigDecimal?,
+    val reservedCents: Long?,
+    val reservedQuantity: BigDecimal?,
     val barAt: Instant,
     val openPrice: BigDecimal,
     val dayOpen: BigDecimal,
@@ -76,7 +79,12 @@ data class PositionKey(val accountId: Long, val symbol: String) : Comparable<Pos
     override fun compareTo(other: PositionKey): Int = compareValuesBy(this, other, { it.accountId }, { it.symbol })
 }
 
-data class PositionChange(val bought: BigDecimal = BigDecimal.ZERO, val sold: BigDecimal = BigDecimal.ZERO)
+// released는 풀 예약 수량. 금액 매도는 체결 수량(sold)보다 크고, 거절은 sold 없이 released만 있다
+data class PositionChange(
+    val bought: BigDecimal = BigDecimal.ZERO,
+    val sold: BigDecimal = BigDecimal.ZERO,
+    val released: BigDecimal = BigDecimal.ZERO,
+)
 
 data class LedgerEntry(
     val accountId: Long,
@@ -91,8 +99,8 @@ data class ExpiredOrder(
     val accountId: Long,
     val symbol: String,
     val side: OrderSide,
-    val amountCents: Long?,
-    val quantity: BigDecimal?,
+    val reservedCents: Long?,
+    val reservedQuantity: BigDecimal?,
 )
 
 @Repository
@@ -117,7 +125,7 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
     // 계좌를 잠근 뒤 새 문장으로 읽어야 그 사이의 취소가 보인다
     fun fillableOrders(accountId: Long, watermark: Instant): List<FillableOrder> = jdbc.query(
         """
-        SELECT o.id, o.account_id, o.symbol, o.side, o.amount_cents, o.quantity,
+        SELECT o.id, o.account_id, o.symbol, o.side, o.amount_cents, o.quantity, o.reserved_cents, o.reserved_quantity,
                bar.bar_at, bar.open_price, opening.day_open, prev.close_raw, pub.publication_id, t.grade, o.accepted_at,
                COALESCE(h.released_at IS NULL AND h.detected_date <= (bar.bar_at AT TIME ZONE 'America/New_York')::date, false) AS halted,
                COALESCE(h.released_at IS NOT NULL AND $CLEARED_THROUGH >= (bar.bar_at AT TIME ZONE 'America/New_York')::date, false) AS split_cleared
@@ -159,6 +167,8 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
                 side = OrderSide.valueOf(rs.getString("side")),
                 amountCents = rs.getObject("amount_cents") as Long?,
                 quantity = rs.getBigDecimal("quantity"),
+                reservedCents = rs.getObject("reserved_cents") as Long?,
+                reservedQuantity = rs.getBigDecimal("reserved_quantity"),
                 barAt = rs.instant("bar_at")!!,
                 openPrice = rs.getBigDecimal("open_price"),
                 dayOpen = rs.getBigDecimal("day_open"),
@@ -247,13 +257,14 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
         }
     }
 
-    fun markZeroFill(orderIds: List<Long>, closedAt: Instant) {
+    fun markRejected(rejections: List<Pair<Long, RejectReason>>, closedAt: Instant) {
         jdbc.batchExactlyOne(
-            "UPDATE trade_order SET status = 'REJECTED', reject_reason = 'ZERO_FILL', closed_at = ? WHERE id = ? AND status = 'OPEN'",
-            orderIds,
-        ) {
-            setInstant(1, closedAt)
-            setLong(2, it)
+            "UPDATE trade_order SET status = 'REJECTED', reject_reason = ?, closed_at = ? WHERE id = ? AND status = 'OPEN'",
+            rejections,
+        ) { (orderId, reason) ->
+            setString(1, reason.name)
+            setInstant(2, closedAt)
+            setLong(3, orderId)
         }
     }
 
@@ -269,7 +280,7 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
             setString(2, key.symbol)
             setBigDecimal(3, change.bought)
             setBigDecimal(4, change.sold)
-            setBigDecimal(5, change.sold)
+            setBigDecimal(5, change.released)
         }
     }
 
@@ -337,7 +348,7 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
               AND NOT EXISTS (SELECT 1 FROM trading_symbol_halt h
                 WHERE h.symbol = b.symbol AND h.released_at IS NULL
                   AND h.detected_date <= (b.bar_at AT TIME ZONE 'America/New_York')::date))
-        RETURNING id, account_id, symbol, side, amount_cents, quantity
+        RETURNING id, account_id, symbol, side, reserved_cents, reserved_quantity
         """,
         PreparedStatementSetter {
             it.setInstant(1, closedAt)
@@ -351,8 +362,8 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
                 accountId = rs.getLong("account_id"),
                 symbol = rs.getString("symbol"),
                 side = OrderSide.valueOf(rs.getString("side")),
-                amountCents = rs.getObject("amount_cents") as Long?,
-                quantity = rs.getBigDecimal("quantity"),
+                reservedCents = rs.getObject("reserved_cents") as Long?,
+                reservedQuantity = rs.getBigDecimal("reserved_quantity"),
             )
         },
     )

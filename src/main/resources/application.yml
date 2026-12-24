@@ -118,6 +118,8 @@ trading:
     tx-timeout-seconds: 3
   fill:
     split-guard-ratio: 0.40
+  order:
+    buffer-ratio: 0.10
   minute-bar:
     # 무료 구독은 최근 15분 SIP를 못 본다
     delay-minutes: 16

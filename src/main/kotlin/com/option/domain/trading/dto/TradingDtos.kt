@@ -59,6 +59,10 @@ data class OrderCommand(
     val side: OrderSide,
     val amountCents: Long?,
     val quantity: BigDecimal?,
+    // 실제로 잠그는 값. 매수는 현금만, 매도는 수량만 있다
+    val reservedCents: Long?,
+    val reservedQuantity: BigDecimal?,
+    val referencePrice: BigDecimal?,
     val acceptedAt: Instant,
     val eligibleFrom: Instant,
 )
@@ -94,10 +98,13 @@ data class OrderView(
     val fillCents: Long? = null,
     val publicationId: Long? = null,
     val signal: SignalType? = null,
+    val reservedCents: Long? = null,
+    val reservedQuantity: BigDecimal? = null,
+    val referencePrice: BigDecimal? = null,
 ) {
     fun toResponse() = OrderResponse(
         id, clientOrderId, symbol, side, amountCents, quantity, status, rejectReason, acceptedAt, eligibleFrom, closedAt,
-        fillBarAt, fillPrice, fillQuantity, fillCents, publicationId, signal,
+        fillBarAt, fillPrice, fillQuantity, fillCents, publicationId, signal, reservedCents, reservedQuantity, referencePrice,
     )
 }
 
@@ -119,6 +126,9 @@ data class OrderResponse(
     val fillCents: Long?,
     val publicationId: Long?,
     val signal: SignalType?,
+    val reservedCents: Long?,
+    val reservedQuantity: BigDecimal?,
+    val referencePrice: BigDecimal?,
 )
 
 // 시세가 없거나 분할 의심으로 정지 중이면 현재가·평가 금액·손익·수익률은 null

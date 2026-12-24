@@ -117,8 +117,12 @@ class TradingControllerIntegrationTest : TradingTestSupport() {
         assertThat(conflict.status).isEqualTo(409)
         assertThat(conflict.tree()["error"]["code"].asText()).isEqualTo("T004")
 
-        val invalid = send(user, order(""""side":"BUY","quantity":1""", UUID.randomUUID()))
-        assertThat(invalid.tree()["error"]["code"].asText()).isEqualTo("T005")
+        listOf(""""side":"BUY","amountCents":1000,"quantity":1""", """"side":"SELL","amountCents":1000,"quantity":1""", """"side":"BUY"""", """"side":"SELL"""")
+            .forEach { body ->
+                val invalid = send(user, order(body, UUID.randomUUID()))
+                assertThat(invalid.status).`as`(body).isEqualTo(400)
+                assertThat(invalid.tree()["error"]["code"].asText()).`as`(body).isEqualTo("T005")
+            }
         assertThat(send(user, order(""""side":"SELL","quantity":1.0000001""", UUID.randomUUID())).status).isEqualTo(400)
 
         val account = send(user, get("/api/trading/account")).tree()["data"]
@@ -333,7 +337,7 @@ class TradingControllerIntegrationTest : TradingTestSupport() {
     private fun cancelAt(command: OrderCommand, at: Instant) = inTx {
         val service = TradingService(
             repository, orderIntake, sessions, Clock.fixed(at, ZoneOffset.UTC),
-            symbolCache, reports, fills, TradingProperties(), minuteBars,
+            symbolCache, reports, fills, TradingProperties(), minuteBars, transactionManager,
         )
         service.cancelOrder(command.accountId, command.clientOrderId)
     }
