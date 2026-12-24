@@ -89,10 +89,11 @@ class MinuteBarCollector(
 
         // 요청 범위의 저장에 성공했고, 지연 봉 유예도 지난 시각까지만 정산한다
         val watermark = minOf(end, settledThrough)
-        val closed = !watermark.isBefore(lastBarAt)
+        val expirableThrough = now.minus(timing.expiryDelayMinutes, ChronoUnit.MINUTES)
+        val closed = !expirableThrough.isBefore(lastBarAt)
         val expireCutoff = sessions.values.asSequence()
             .map { it.closeAt.minusSeconds(60) }
-            .filter { !it.isAfter(watermark) }
+            .filter { !it.isAfter(expirableThrough) }
             .maxOrNull()
         return MinuteBarCollectResult(watermark, written, target.sessionDate.takeIf { closed }, expireCutoff)
     }

@@ -81,7 +81,7 @@ class MinuteBarCollectorTest : TradingTestSupport() {
         val result = collector(et("2026-12-21T10:00"), symbols).collect(context)
 
         assertThat(fakeAlpaca.calls(path)).isEqualTo(2)
-        assertThat(result.watermark).isEqualTo(et("2026-12-21T09:39"))
+        assertThat(result.watermark).isEqualTo(et("2026-12-21T09:43"))
         assertThat(result.barsWritten).isEqualTo(2)
         assertThat(context.rowsWritten).isEqualTo(2)
         assertThat(context.symbolsOk).isEqualTo(150)
@@ -120,6 +120,17 @@ class MinuteBarCollectorTest : TradingTestSupport() {
         assertThat(fakeAlpaca.queries.last()).contains("start=2026-12-21T20:54:00Z")
         assertThat(done.watermark).isEqualTo(et("2026-12-21T15:59"))
         assertThat(done.barsWritten).isZero()
+    }
+
+    @Test
+    fun `접수 시점의 워터마크는 체결 가능 시각보다 앞이고 2분 뒤 실행에서 그 봉을 정산한다`() {
+        tradingDay("2026-12-21")
+        fakeAlpaca.on(path, Reply(body = """{"bars":{},"next_page_token":null}"""))
+        fun watermark(at: String) = collector(et("2026-12-21T$at")).collect(context()).watermark
+
+        assertThat(watermark("10:30:20")).isEqualTo(et("2026-12-21T10:13"))
+        assertThat(watermark("10:31:00")).isEqualTo(et("2026-12-21T10:14"))
+        assertThat(watermark("10:32:00")).isEqualTo(et("2026-12-21T10:15"))
     }
 
     @Test

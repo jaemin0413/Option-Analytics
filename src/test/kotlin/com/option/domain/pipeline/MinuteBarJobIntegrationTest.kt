@@ -138,7 +138,7 @@ class MinuteBarJobIntegrationTest : TradingTestSupport() {
     fun `한 종목의 마감 봉만 먼저 와도 다른 종목의 마감 봉을 유예 시간까지 기다린다`() {
         val lastBar = Instant.parse("2026-12-21T20:59:00Z")
         fakeAlpaca.once(path, bars(lastBar to 10))
-        run(afterClose.minusSeconds(60))
+        run(Instant.parse("2026-12-21T21:15:00Z"))
         assertThat(count("trade_order WHERE status = 'OPEN'")).isEqualTo(2)
 
         fakeAlpaca.once(path, bars(lastBar to 7, symbol = "ZZZ"))
@@ -148,6 +148,27 @@ class MinuteBarJobIntegrationTest : TradingTestSupport() {
             .containsExactly("FILLED", "FILLED")
         assertThat(jdbc.queryForObject("SELECT fill_price::text FROM trade_order WHERE symbol = 'ZZZ'", String::class.java))
             .isEqualTo("7.000000")
+        assertReconciled()
+    }
+
+    @Test
+    fun `마감 봉이 16시 18분에 와도 만료하지 않고 체결하며 봉이 없으면 16시 20분에 만료한다`() {
+        val order = lastMinuteOrder()
+        accept(buy(2, 500, "ZZZ", at = Instant.parse("2026-12-21T20:58:00Z")))
+        fakeAlpaca.on(path, bars())
+        run(Instant.parse("2026-12-21T21:16:00Z"))
+        run(Instant.parse("2026-12-21T21:17:00Z"))
+        assertThat(row(order)["status"]).isEqualTo("OPEN")
+
+        fakeAlpaca.once(path, bars(Instant.parse("2026-12-21T20:59:00Z") to 7))
+        run(Instant.parse("2026-12-21T21:18:00Z"))
+        assertThat(row(order)["status"]).isEqualTo("FILLED")
+        assertThat(row(order)["fill_price"].toString()).isEqualTo("7.000000")
+
+        run(Instant.parse("2026-12-21T21:19:00Z"))
+        assertThat(count("trade_order WHERE status = 'EXPIRED'")).isZero()
+        run(afterClose)
+        assertThat(count("trade_order WHERE symbol = 'ZZZ' AND status = 'EXPIRED'")).isEqualTo(2)
         assertReconciled()
     }
 
@@ -166,7 +187,7 @@ class MinuteBarJobIntegrationTest : TradingTestSupport() {
         fakeAlpaca.once(path, Reply(body =
             """{"bars":{"AAA":[{"t":"$lastBar","o":10,"h":11,"l":8,"c":10,"v":1}]},"next_page_token":null}""",
         ))
-        assertThat(run(lastBar.plusSeconds(21 * 60)).status).isEqualTo(RunStatus.SUCCESS)
+        assertThat(run(lastBar.plusSeconds(17 * 60)).status).isEqualTo(RunStatus.SUCCESS)
 
         val stored = minuteBars.findBars("AAA", lastBar).single()
         assertThat(stored.lowPrice).isEqualByComparingTo("8")

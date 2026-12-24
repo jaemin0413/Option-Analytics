@@ -182,7 +182,7 @@ class TradingSignalReportIntegrationTest : TradingTestSupport() {
         assertThat(daily["grade"].asText()).isEqualTo("UP")
         assertThat(daily["publicationId"].asLong()).isEqualTo(publication)
         assertThat(Instant.parse(daily["estimatedFillBarAt"].asText())).isEqualTo(now.plusSeconds(3600))
-        assertThat(Instant.parse(daily["estimatedConfirmAt"].asText())).isEqualTo(now.plusSeconds(3600 + 21 * 60))
+        assertThat(Instant.parse(daily["estimatedConfirmAt"].asText())).isEqualTo(now.plusSeconds(3600 + 17 * 60))
 
         sessions.deleteAll()
         session(now.minusSeconds(3600), now.plusSeconds(3600))

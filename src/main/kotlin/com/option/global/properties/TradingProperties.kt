@@ -22,6 +22,9 @@ data class TradingProperties(
 
     data class MinuteBar(val delayMinutes: Long = 16, val retentionDays: Int = 5) {
         val lateArrivalMinutes: Long = 5
-        val settlementDelayMinutes: Long get() = delayMinutes + lateArrivalMinutes
+
+        val settlementGraceMinutes: Long = 1
+        val settlementDelayMinutes: Long get() = delayMinutes + settlementGraceMinutes
+        val expiryDelayMinutes: Long get() = delayMinutes + lateArrivalMinutes
     }
 }
