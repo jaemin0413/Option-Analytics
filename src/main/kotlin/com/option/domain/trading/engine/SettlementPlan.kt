@@ -80,7 +80,7 @@ internal class SettlementPlan(openLots: List<Lot>) {
     fun toResult() = EngineResult(filled = filled.size, rejected = rejections.size, splitGuardSkipped = splitGuardSkipped)
 
     private fun addFilled(order: FillableOrder, quantity: BigDecimal, cents: Long, signal: SignalType) {
-        filled += FilledOrder(order.id, order.barAt, order.openPrice, quantity, cents, order.publicationId, signal)
+        filled += FilledOrder(order.id, order.barAt, order.fillPrice, quantity, cents, order.publicationId, signal)
     }
 
     private fun movePosition(order: FillableOrder, change: PositionChange) {

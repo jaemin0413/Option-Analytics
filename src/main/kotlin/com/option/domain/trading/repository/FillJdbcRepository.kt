@@ -25,7 +25,7 @@ data class FillableOrder(
     val reservedCents: Long?,
     val reservedQuantity: BigDecimal?,
     val barAt: Instant,
-    val openPrice: BigDecimal,
+    val fillPrice: BigDecimal,
     val dayOpen: BigDecimal,
     val previousClose: BigDecimal?,
     val publicationId: Long?,
@@ -103,6 +103,21 @@ data class ExpiredOrder(
     val reservedQuantity: BigDecimal?,
 )
 
+// 체결, 만료, 취소가 같은 분봉 조건을 사용한다. o는 주문, b는 분봉이다.
+internal const val ORDER_BAR_ELIGIBLE = """
+    b.symbol = o.symbol AND b.bar_at >= o.eligible_from
+    AND b.bar_at < COALESCE((SELECT s.close_at FROM market_session s WHERE s.close_at > o.eligible_from
+                            ORDER BY s.close_at LIMIT 1), 'infinity'::timestamptz)
+    AND (o.limit_price IS NULL OR (o.side = 'BUY' AND b.low_price <= o.limit_price)
+        OR (o.side = 'SELL' AND b.high_price >= o.limit_price))
+"""
+
+internal const val ORDER_BAR_NOT_HALTED = """
+    NOT EXISTS (SELECT 1 FROM trading_symbol_halt h
+                WHERE h.symbol = b.symbol AND h.released_at IS NULL
+                  AND h.detected_date <= (b.bar_at AT TIME ZONE 'America/New_York')::date)
+"""
+
 @Repository
 class FillJdbcRepository(private val jdbc: JdbcTemplate) {
 
@@ -126,13 +141,13 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
     fun fillableOrders(accountId: Long, watermark: Instant): List<FillableOrder> = jdbc.query(
         """
         SELECT o.id, o.account_id, o.symbol, o.side, o.amount_cents, o.quantity, o.reserved_cents, o.reserved_quantity,
-               bar.bar_at, bar.open_price, opening.day_open, prev.close_raw, pub.publication_id, t.grade, o.accepted_at,
+               bar.bar_at, bar.fill_price, opening.day_open, prev.close_raw, pub.publication_id, t.grade, o.accepted_at,
                COALESCE(h.released_at IS NULL AND h.detected_date <= (bar.bar_at AT TIME ZONE 'America/New_York')::date, false) AS halted,
                COALESCE(h.released_at IS NOT NULL AND $CLEARED_THROUGH >= (bar.bar_at AT TIME ZONE 'America/New_York')::date, false) AS split_cleared
         FROM trade_order o
         CROSS JOIN LATERAL (
-            SELECT b.bar_at, b.open_price FROM minute_bar b
-            WHERE b.symbol = o.symbol AND b.bar_at >= o.eligible_from AND b.bar_at <= ? AND b.bar_at < $VALID_UNTIL
+            SELECT b.bar_at, $FILL_PRICE AS fill_price FROM minute_bar b
+            WHERE b.bar_at <= ? AND $ORDER_BAR_ELIGIBLE
             ORDER BY b.bar_at LIMIT 1
         ) bar
         CROSS JOIN LATERAL (
@@ -170,7 +185,7 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
                 reservedCents = rs.getObject("reserved_cents") as Long?,
                 reservedQuantity = rs.getBigDecimal("reserved_quantity"),
                 barAt = rs.instant("bar_at")!!,
-                openPrice = rs.getBigDecimal("open_price"),
+                fillPrice = rs.getBigDecimal("fill_price"),
                 dayOpen = rs.getBigDecimal("day_open"),
                 previousClose = rs.getBigDecimal("close_raw"),
                 publicationId = rs.getObject("publication_id") as Long?,
@@ -344,10 +359,7 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
         WHERE o.account_id = ? AND o.status = 'OPEN' AND o.eligible_from <= ?
           AND NOT EXISTS (
             SELECT 1 FROM minute_bar b
-            WHERE b.symbol = o.symbol AND b.bar_at >= o.eligible_from AND b.bar_at <= ? AND b.bar_at < $VALID_UNTIL
-              AND NOT EXISTS (SELECT 1 FROM trading_symbol_halt h
-                WHERE h.symbol = b.symbol AND h.released_at IS NULL
-                  AND h.detected_date <= (b.bar_at AT TIME ZONE 'America/New_York')::date))
+            WHERE b.bar_at <= ? AND $ORDER_BAR_ELIGIBLE AND $ORDER_BAR_NOT_HALTED)
         RETURNING id, account_id, symbol, side, reserved_cents, reserved_quantity
         """,
         PreparedStatementSetter {
@@ -420,9 +432,8 @@ class FillJdbcRepository(private val jdbc: JdbcTemplate) {
     private companion object {
         const val CLEARED_THROUGH = "GREATEST(h.detected_date, (h.released_at AT TIME ZONE 'America/New_York')::date)"
 
-        // 주문의 유효 거래일 마감. 거래일 자료가 없으면 상한이 없다
-        const val VALID_UNTIL = "COALESCE((SELECT s.close_at FROM market_session s WHERE s.close_at > o.eligible_from " +
-            "ORDER BY s.close_at LIMIT 1), 'infinity'::timestamptz)"
+        const val FILL_PRICE = "CASE o.side WHEN 'BUY' THEN LEAST(b.open_price, o.limit_price) " +
+            "ELSE GREATEST(b.open_price, o.limit_price) END"
 
         // day 앞의 가장 최근 종가. 일봉(sip)과 분봉 중 날짜가 늦은 쪽, 같은 날이면 일봉
         fun previousClose(symbol: String, day: String) = """

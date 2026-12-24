@@ -193,7 +193,7 @@ class TradingSignalReportIntegrationTest : TradingTestSupport() {
         assertThat(minute["delayedPrice"].asDouble()).isEqualTo(11.0)
         assertThat(Instant.parse(minute["barAt"].asText())).isEqualTo(T0)
         assertThat(minute["halted"].asBoolean()).isTrue()
-        assertThat(Instant.parse(minute["estimatedFillBarAt"].asText())).isBetween(now, now.plusSeconds(180))
+        assertThat(Instant.parse(minute["estimatedFillBarAt"].asText())).isBetween(now.minusSeconds(960), now.minusSeconds(780))
     }
 
     @Test

@@ -49,7 +49,9 @@ class TradingController(
     @GetMapping("/account")
     fun getAccount(@UserId userId: Long): ApiResponse<AccountResponse> = ApiResponse.ok(tradingService.getAccount(userId))
 
-    @Operation(summary = "주문 접수", description = "새 주문은 201, 같은 주문 ID 재시도는 200. 잔고 부족은 status REJECTED로 저장합니다.")
+    @Operation(summary = "주문 접수", description = "새 주문은 201, 같은 주문 ID 재시도는 200. 잔고 부족은 status REJECTED로 저장합니다. " +
+        "orderType은 MARKET(기본) 또는 LIMIT이며 limitPrice는 LIMIT에만 필요합니다. " +
+        "LIMIT은 당일 유효하고 전량 체결만 합니다.")
     @PostMapping("/orders")
     fun placeOrder(
         @UserId userId: Long,
@@ -75,7 +77,8 @@ class TradingController(
     fun getOrder(@UserId userId: Long, @PathVariable clientOrderId: UUID): ApiResponse<OrderResponse> =
         ApiResponse.ok(tradingService.getOrder(userId, clientOrderId))
 
-    @Operation(summary = "주문 취소", description = "장중에는 체결 가능 시각 전, 장외에는 다음 개장 전까지")
+    @Operation(summary = "주문 취소", description = "LIMIT은 대기 중이고 공개된 분봉이 체결 조건을 충족하기 전까지. " +
+        "MARKET은 체결 대상 분봉이 공개되기 전까지")
     @DeleteMapping("/orders/{clientOrderId}")
     fun cancelOrder(@UserId userId: Long, @PathVariable clientOrderId: UUID): ApiResponse<OrderResponse> =
         ApiResponse.ok(tradingService.cancelOrder(userId, clientOrderId))

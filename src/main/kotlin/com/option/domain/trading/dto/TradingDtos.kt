@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.deser.std.StdDeserializer
 import com.option.domain.model.calculator.ta.Grade
 import com.option.domain.trading.vo.OrderSide
 import com.option.domain.trading.vo.OrderStatus
+import com.option.domain.trading.vo.OrderType
 import com.option.domain.trading.vo.RejectReason
 import com.option.domain.trading.vo.SignalType
 import jakarta.validation.constraints.DecimalMax
@@ -49,6 +50,9 @@ data class PlaceOrderRequest(
     // @Digits는 1e2147483647을 통과시키므로 상한을 따로 둔다
     @field:Positive @field:Digits(integer = 12, fraction = 6) @field:DecimalMax("999999999999.999999")
     val quantity: BigDecimal? = null,
+    val orderType: OrderType? = null,
+    @field:Positive @field:Digits(integer = 12, fraction = 6) @field:DecimalMax("999999999999.999999")
+    val limitPrice: BigDecimal? = null,
 )
 
 data class OrderCommand(
@@ -65,11 +69,21 @@ data class OrderCommand(
     val referencePrice: BigDecimal?,
     val acceptedAt: Instant,
     val eligibleFrom: Instant,
+    val orderType: OrderType = OrderType.MARKET,
+    val limitPrice: BigDecimal? = null,
 )
 
 object RequestHasher {
-    fun hash(accountId: Long, symbol: String, side: OrderSide, amountCents: Long?, quantity: BigDecimal?): String {
-        val text = "$accountId|${symbol.uppercase()}|$side|${amountCents ?: ""}|${quantity?.stripTrailingZeros()?.toPlainString() ?: ""}"
+    fun hash(
+        accountId: Long,
+        symbol: String,
+        side: OrderSide,
+        amountCents: Long?,
+        quantity: BigDecimal?,
+        limitPrice: BigDecimal? = null,
+    ): String {
+        val market = "$accountId|${symbol.uppercase()}|$side|${amountCents ?: ""}|${quantity?.stripTrailingZeros()?.toPlainString() ?: ""}"
+        val text = if (limitPrice == null) market else "$market|LIMIT|${limitPrice.stripTrailingZeros().toPlainString()}"
         return MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).let { HexFormat.of().formatHex(it) }
     }
 }
@@ -101,10 +115,13 @@ data class OrderView(
     val reservedCents: Long? = null,
     val reservedQuantity: BigDecimal? = null,
     val referencePrice: BigDecimal? = null,
+    val orderType: OrderType = OrderType.MARKET,
+    val limitPrice: BigDecimal? = null,
 ) {
     fun toResponse() = OrderResponse(
         id, clientOrderId, symbol, side, amountCents, quantity, status, rejectReason, acceptedAt, eligibleFrom, closedAt,
         fillBarAt, fillPrice, fillQuantity, fillCents, publicationId, signal, reservedCents, reservedQuantity, referencePrice,
+        orderType, limitPrice,
     )
 }
 
@@ -129,6 +146,8 @@ data class OrderResponse(
     val reservedCents: Long?,
     val reservedQuantity: BigDecimal?,
     val referencePrice: BigDecimal?,
+    val orderType: OrderType,
+    val limitPrice: BigDecimal?,
 )
 
 // 시세가 없거나 분할 의심으로 정지 중이면 현재가·평가 금액·손익·수익률은 null

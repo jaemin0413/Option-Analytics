@@ -139,8 +139,8 @@ class FillEngine(
     }
 
     private fun settleBuy(order: FillableOrder, plan: SettlementPlan) {
-        val quantity = order.quantity ?: quantityFor(order.amountCents!!, order.openPrice)
-        val cents = quantity.multiply(order.openPrice).movePointRight(2).setScale(0, RoundingMode.HALF_UP)
+        val quantity = order.quantity ?: quantityFor(order.amountCents!!, order.fillPrice)
+        val cents = quantity.multiply(order.fillPrice).movePointRight(2).setScale(0, RoundingMode.HALF_UP)
         when {
             // 금액 매수는 수량을 내림하므로 여기에 걸리지 않는다. 큰 값이 Long을 넘기 전에 비교한다
             cents > BigDecimal.valueOf(order.reservedCents!!) -> plan.reject(order, RejectReason.PRICE_BUFFER_EXCEEDED)
@@ -150,9 +150,9 @@ class FillEngine(
     }
 
     private fun settleSell(order: FillableOrder, plan: SettlementPlan) {
-        val quantity = order.quantity ?: quantityFor(order.amountCents!!, order.openPrice)
+        val quantity = order.quantity ?: quantityFor(order.amountCents!!, order.fillPrice)
         if (quantity > order.reservedQuantity!!) return plan.reject(order, RejectReason.PRICE_BUFFER_EXCEEDED)
-        val cents = calcSellCents(quantity, order.openPrice)
+        val cents = calcSellCents(quantity, order.fillPrice)
         // 수량 매도는 0센트여도 체결한다
         if (order.amountCents != null && cents == 0L) return plan.reject(order, RejectReason.ZERO_FILL)
         plan.fillSell(order, quantity, cents, toSignal(order.side, order.grade))

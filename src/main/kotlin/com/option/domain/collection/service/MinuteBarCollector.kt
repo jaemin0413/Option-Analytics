@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 data class MinuteBarCollectResult(
     val watermark: Instant?,
-    val barsInserted: Int,
+    val barsWritten: Int,
     // 마감 뒤 지연 봉 유예까지 지난 거래일. 아니면 null
     val closedSession: LocalDate?,
     // 이 시각까지의 주문은 만료해도 된다
@@ -71,7 +71,7 @@ class MinuteBarCollector(
         val end = minOf(delayedEnd, lastBarAt)
         val maxBarAt = minuteBarJdbcRepository.findMaxBarAt()
         if (maxBarAt != null) latestBarAt.set(maxBarAt)
-        // 늦게 도착하는 봉이 있어 5분 겹쳐 받는다. 중복은 저장할 때 걸러진다
+        // 늦게 도착하는 봉과 보정값을 보완하기 위해 5분 겹쳐 받는다
         val start = if (maxBarAt == null) target.openAt else
             maxOf(maxBarAt.minus(timing.lateArrivalMinutes, ChronoUnit.MINUTES), retentionFloor(target.sessionDate))
 
@@ -80,9 +80,9 @@ class MinuteBarCollector(
         // 묶음 실패는 그대로 올린다. 일부 종목만 저장하면 워터마크가 빠진 봉을 건너뛴다
         // shortcut: 전부 메모리에 모은다. 며칠 밀린 따라잡기가 힙을 넘기면 거래일 단위로 나눠 저장한다
         val bars = symbols.chunked(CHUNK).flatMap { fetch(context, it, start, end, sessions) }
-        val inserted = jobRunner.inTransaction(context) { minuteBarJdbcRepository.insertAll(bars) }
+        val written = jobRunner.inTransaction(context) { minuteBarJdbcRepository.upsertAll(bars) }
 
-        context.rowsWritten += inserted
+        context.rowsWritten += written
         context.symbolsOk += symbols.size
         val latest = listOfNotNull(maxBarAt, bars.maxOfOrNull { it.barAt }).maxOrNull()
         if (latest != null) latestBarAt.set(latest)
@@ -94,7 +94,7 @@ class MinuteBarCollector(
             .map { it.closeAt.minusSeconds(60) }
             .filter { !it.isAfter(watermark) }
             .maxOrNull()
-        return MinuteBarCollectResult(watermark, inserted, target.sessionDate.takeIf { closed }, expireCutoff)
+        return MinuteBarCollectResult(watermark, written, target.sessionDate.takeIf { closed }, expireCutoff)
     }
 
     // referenceSession까지 보관 거래일 수만큼 남기고 지운다
@@ -143,19 +143,18 @@ class MinuteBarCollector(
                         invalidPrices.increment()
                         continue
                     }
-                    // 체결은 시가만 쓴다. 표시용 값이 잘못됐다고 봉을 버리면 다음 봉 가격에 체결되므로 보정해 저장한다
                     val parsedHigh = price(bar.path("h"))
                     val parsedLow = price(bar.path("l"))
                     val rawVolume = bar.path("v")
                     val high = maxOf(open, close, parsedHigh ?: open)
                     val low = minOf(open, close, parsedLow ?: open)
+                    val highReported = parsedHigh == high
+                    val lowReported = parsedLow == low
                     val volume = if (rawVolume.canConvertToLong()) rawVolume.longValue().coerceAtLeast(0) else 0L
-                    if (parsedHigh == null || high.compareTo(parsedHigh) != 0 || parsedLow == null || low.compareTo(parsedLow) != 0 ||
-                        !rawVolume.canConvertToLong() || rawVolume.longValue() < 0
-                    ) {
+                    if (!highReported || !lowReported || !rawVolume.canConvertToLong() || rawVolume.longValue() < 0) {
                         logger.warn("고가·저가·거래량을 보정한 분봉 symbol={} barAt={}", symbol, barAt)
                     }
-                    bars += MinuteBarRow(symbol, barAt, open, high, low, close, volume)
+                    bars += MinuteBarRow(symbol, barAt, open, high, low, close, volume, highReported, lowReported)
                 }
             }
         }

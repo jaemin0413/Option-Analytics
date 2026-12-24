@@ -82,7 +82,7 @@ class MinuteBarCollectorTest : TradingTestSupport() {
 
         assertThat(fakeAlpaca.calls(path)).isEqualTo(2)
         assertThat(result.watermark).isEqualTo(et("2026-12-21T09:39"))
-        assertThat(result.barsInserted).isEqualTo(2)
+        assertThat(result.barsWritten).isEqualTo(2)
         assertThat(context.rowsWritten).isEqualTo(2)
         assertThat(context.symbolsOk).isEqualTo(150)
         assertThat(jdbc.queryForObject("SELECT open_price::text FROM minute_bar WHERE symbol = 'AAA'", String::class.java))
@@ -119,7 +119,7 @@ class MinuteBarCollectorTest : TradingTestSupport() {
         assertThat(fakeAlpaca.calls(path)).isEqualTo(3)
         assertThat(fakeAlpaca.queries.last()).contains("start=2026-12-21T20:54:00Z")
         assertThat(done.watermark).isEqualTo(et("2026-12-21T15:59"))
-        assertThat(done.barsInserted).isZero()
+        assertThat(done.barsWritten).isZero()
     }
 
     @Test
@@ -131,7 +131,7 @@ class MinuteBarCollectorTest : TradingTestSupport() {
         collector(et("2026-12-21T10:01")).collect(context())
         val result = collector(et("2026-12-21T10:02")).collect(context())
 
-        assertThat(result.barsInserted).isEqualTo(1)
+        assertThat(result.barsWritten).isEqualTo(1)
         assertThat(storedTimes()).containsExactly(et("2026-12-21T09:44"), et("2026-12-21T09:45"))
     }
 
@@ -225,9 +225,26 @@ class MinuteBarCollectorTest : TradingTestSupport() {
 
         val result = collector(et("2026-12-21T10:00")).collect(context())
 
-        assertThat(result.barsInserted).isEqualTo(cases.size)
+        assertThat(result.barsWritten).isEqualTo(cases.size)
         assertThat(storedOhlcv()).containsExactlyElementsOf(cases.map { it.second })
         assertThat(invalidPriceCount()).isZero()
+    }
+
+    @Test
+    fun `고가 재수집은 기존 시가와 종가를 만족하는 첫 정상값만 반영한다`() {
+        tradingDay("2026-12-21")
+        val now = et("2026-12-21T10:00")
+        fun collect(fields: String): Int {
+            replyBars(listOf(fields))
+            return collector(now).collect(context()).barsWritten
+        }
+        assertThat(collect(""""o":10,"c":11,"l":9,"v":1""")).isEqualTo(1)
+        assertThat(collect(""""o":9,"c":10,"h":10.5,"l":8,"v":2""")).isZero()
+        assertThat(collect(""""o":10,"c":11,"h":13,"l":8,"v":2""")).isEqualTo(1)
+        assertThat(collect(""""o":10,"c":11,"l":7,"v":3""")).isZero()
+        assertThat(collect(""""o":10,"c":11,"h":14,"l":7,"v":3""")).isZero()
+
+        assertThat(storedOhlcv()).containsExactly(ohlcv("13.000000", "9.000000", 1))
     }
 
     @Test

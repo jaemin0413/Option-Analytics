@@ -12,6 +12,15 @@ enum class OrderSide {
     }
 }
 
+enum class OrderType {
+    MARKET, LIMIT;
+
+    companion object {
+        @JvmStatic @JsonCreator
+        fun from(value: String) = valueOf(value)
+    }
+}
+
 enum class OrderStatus { OPEN, FILLED, CANCELLED, REJECTED, EXPIRED }
 
 enum class RejectReason { INSUFFICIENT_CASH, INSUFFICIENT_POSITION, ZERO_FILL, PRICE_BUFFER_EXCEEDED }
