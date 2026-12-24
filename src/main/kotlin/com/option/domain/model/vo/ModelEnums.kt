@@ -8,6 +8,9 @@ enum class Signal { UP, DOWN, FLAT, ABSTAIN, NO_DATA, POSITIVE, NEGATIVE, IN_RAN
 
 enum class IvSource { PROVIDER, BACKFILL }
 
+// 종목 상세 옵션 값을 가져온 만기 종류. 저장하지 않는다
+enum class ExpiryType { WEEKLY, MONTHLY }
+
 // 과거 성적 조건. 실채점은 PUBLISHED 발표, 백테스트는 BACKFILL 발표만 본다
 enum class HitRateMode { LIVE, BACKTEST }
 

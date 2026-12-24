@@ -181,6 +181,78 @@ class ModelApiIntegrationTest : IntegrationTest() {
     }
 
     @Test
+    fun `이번 주 만기가 없으면 월물 값을 MONTHLY로 주고 직전 세션에서 채운 미결제약정 20개로 맥스페인을 낸다`() {
+        val id = publish(base)
+        taScores.insertAll(listOf(row(id, "AAA", Grade.UP, 7.0)))
+        val expiry = days[440]
+        metrics.save(monthlyOnly(id, expiry))
+        options.insertAll(monthlyContracts(expiry, null) + monthlyContracts(expiry, 20, prior))
+
+        val option = data("/api/tickers/AAA")["options"]
+
+        assertThat(option["expiryType"].asText()).isEqualTo("MONTHLY")
+        assertThat(option["strikesExpiry"].asText()).isEqualTo(expiry.toString())
+        assertThat(listOf("put", "pain", "call", "gex").map { option[it].asDouble() }).containsExactly(80.0, 110.0, 120.0, 2.0e8)
+        listOf("sigma", "low", "high").forEach { assertThat(option[it].isNull).describedAs(it).isTrue() }
+        // 주간 RV 폭 3의 ±6 안과 벽, 맥스페인. 130은 빠진다
+        assertThat(option["strikes"].map { it["strike"].asDouble() }).containsExactly(120.0, 110.0, 102.0, 101.0, 100.0, 99.0, 98.0, 97.0, 96.0, 80.0)
+        assertThat(option["strikes"][1]["put"].asLong()).isEqualTo(10)
+    }
+
+    @Test
+    fun `월물의 미결제약정 있는 계약이 20개 미만이면 맥스페인만 비고 행사가에도 넣지 않는다`() {
+        val id = publish(base)
+        taScores.insertAll(listOf(row(id, "AAA", Grade.UP, 7.0)))
+        val expiry = days[440]
+        metrics.save(monthlyOnly(id, expiry))
+        options.insertAll(monthlyContracts(expiry, 19))
+
+        val option = data("/api/tickers/AAA")["options"]
+
+        assertThat(option["pain"].isNull).isTrue()
+        assertThat(listOf("put", "call", "gex").map { option[it].asDouble() }).containsExactly(80.0, 120.0, 2.0e8)
+        assertThat(option["expiryType"].asText()).isEqualTo("MONTHLY")
+        assertThat(option["strikes"].map { it["strike"].asDouble() }).containsExactly(120.0, 102.0, 101.0, 100.0, 99.0, 98.0, 97.0, 96.0, 80.0)
+    }
+
+    @Test
+    fun `주간과 월물 만기가 모두 없으면 만기와 값이 null이고 행사가는 비어 있다`() {
+        val id = publish(base)
+        taScores.insertAll(listOf(row(id, "AAA", Grade.UP, 7.0)))
+        metrics.save(metric(id, "AAA", 100.0))
+        options.insertAll(listOf(option(100.0, OptionType.PUT, days[440], 10)))
+
+        val option = data("/api/tickers/AAA")["options"]
+
+        listOf("expiryType", "strikesExpiry", "put", "pain", "call", "gex").forEach { assertThat(option[it].isNull).describedAs(it).isTrue() }
+        assertThat(option["strikes"]).isEmpty()
+    }
+
+    @Test
+    fun `주간 만기가 있으면 일부 값이 비어도 월물 값으로 채우지 않는다`() {
+        val id = publish(base)
+        taScores.insertAll(listOf(row(id, "AAA", Grade.UP, 7.0)))
+        val weekly = days[424]
+        val monthly = days[440]
+        metrics.save(
+            TickerDailyMetric(
+                publicationId = id, symbol = "AAA", baseSession = base, targetSession = days[421], weekTargetSession = days[424], baseClose = 100.0,
+                weekRvWidth = 3.0, maxpainExpiry = weekly, putWallStrike = 99.0, monthlyExpiry = monthly, monthlyMaxpainStrike = 110.0,
+                monthlyPutWallStrike = 80.0, monthlyCallWallStrike = 120.0, gexMonthly = 2.0e8,
+            ),
+        )
+        options.insertAll(listOf(option(99.0, OptionType.PUT, weekly, 5)) + monthlyContracts(monthly, 20))
+
+        val option = data("/api/tickers/AAA")["options"]
+
+        assertThat(option["expiryType"].asText()).isEqualTo("WEEKLY")
+        assertThat(option["strikesExpiry"].asText()).isEqualTo(weekly.toString())
+        assertThat(option["put"].asDouble()).isEqualTo(99.0)
+        listOf("pain", "call", "gex").forEach { assertThat(option[it].isNull).describedAs(it).isTrue() }
+        assertThat(option["strikes"].map { it["strike"].asDouble() }).containsExactly(99.0)
+    }
+
+    @Test
     fun `기준일 봉이 없는 종목은 차트가 404 M003이다`() {
         // 기준일 전날까지만 봉이 있다
         stockBars.insertAll(days.take(420).map { bar("AAA", it, 100.0, 1_000_000) })
@@ -368,13 +440,13 @@ class ModelApiIntegrationTest : IntegrationTest() {
         val result = TaScoreCalculator.score(series, series.bars.lastIndex, inputs)
         taScores.insertAll(listOf(TaScore.of(today, "AAA", result, inputs, emptyList(), null)))
 
-        // 현재가 ±2σ, 여기서는 ±4 안 행사가와 범위 밖 벽 둘이 나오고 범위 밖이고 벽도 아닌 ±6은 빠진다
+        // 현재가 ±2σ, 여기서는 RV 폭이 아니라 IV 폭으로 ±4 안 행사가와 범위 밖 벽 둘이 나오고 범위 밖이고 벽도 아닌 ±6은 빠진다
         val center = Math.round(close).toDouble()
         val expiry = days[424]
         metrics.save(
             TickerDailyMetric(
                 publicationId = today, symbol = "AAA", baseSession = base, targetSession = days[421], weekTargetSession = days[424],
-                baseClose = close, weekWidth = 2.0, maxpainExpiry = expiry, maxpainStrike = center, putWallStrike = center - 10, callWallStrike = center + 10,
+                baseClose = close, weekWidth = 2.0, weekRvWidth = 10.0, maxpainExpiry = expiry, maxpainStrike = center, putWallStrike = center - 10, callWallStrike = center + 10,
                 gexWeekly = 1.61e9, pcrVolume = 0.93, pcrOi = 1.55, pcrPercentile = 52.0, iv30 = 0.188, iv60 = 0.2, skew30 = 0.038,
             ),
         )
@@ -393,8 +465,10 @@ class ModelApiIntegrationTest : IntegrationTest() {
         assertThat(indicators.filter { it["displayOnly"].asBoolean() }.map { it["id"].asText() }).containsExactly("atr", "rv", "iv")
         val option = detail["options"]
         assertThat(keys(option)).containsExactlyInAnyOrder(
-            "put", "pain", "call", "gex", "pcr", "pcrRank", "oiPcr", "iv", "ivRank", "skew", "term", "low", "high", "sigma", "strikesExpiry", "strikes",
+            "put", "pain", "call", "gex", "pcr", "pcrRank", "oiPcr", "iv", "ivRank", "skew", "term", "low", "high", "sigma", "expiryType", "strikesExpiry", "strikes",
         )
+        assertThat(option["expiryType"].asText()).isEqualTo("WEEKLY")
+        assertThat(listOf("put", "pain", "call", "gex").map { option[it].asDouble() }).containsExactly(center - 10, center, center + 10, 1.61e9)
         assertThat(option["iv"].asDouble()).isCloseTo(18.8, within(1e-9))
         assertThat(option["skew"].asDouble()).isCloseTo(3.8, within(1e-9))
         assertThat(option["term"].asDouble()).isCloseTo(0.94, within(1e-9))
@@ -600,6 +674,20 @@ class ModelApiIntegrationTest : IntegrationTest() {
         assertThat(data("/api/tickers/SOXX")["analysis"]["name"].asText()).isEqualTo(names["SOXX"])
         assertThat(named(data("/api/dashboard")["changes"])).isEqualTo(mapOf("SOXX" to names["SOXX"]))
     }
+
+    // 이번 주 만기 없이 월물 값만 있는 지표 행
+    private fun monthlyOnly(publicationId: Long, expiry: LocalDate) = TickerDailyMetric(
+        publicationId = publicationId, symbol = "AAA", baseSession = base, targetSession = days[421], weekTargetSession = days[424], baseClose = 100.0,
+        weekRvWidth = 3.0, monthlyExpiry = expiry, monthlyMaxpainStrike = 110.0, monthlyPutWallStrike = 80.0, monthlyCallWallStrike = 120.0,
+        gexMonthly = 2.0e8,
+    )
+
+    // 행사가 10개의 풋과 콜 20계약과 130 콜. withOi가 null이면 미결제약정이 모두 비고, 아니면 앞에서 withOi개만 10이고 나머지는 0
+    private fun monthlyContracts(expiry: LocalDate, withOi: Int?, session: LocalDate = base): List<OptionDaily> =
+        listOf(80, 96, 97, 98, 99, 100, 101, 102, 110, 120)
+            .flatMap { strike -> listOf(OptionType.PUT, OptionType.CALL).map { strike.toDouble() to it } }
+            .plus(130.0 to OptionType.CALL)
+            .mapIndexed { i, (strike, type) -> option(strike, type, expiry, withOi?.let { if (i < it) 10L else 0L }, session) }
 
     private fun option(strike: Double, type: OptionType, expiry: LocalDate, oi: Long?, session: LocalDate = base): OptionDaily {
         val code = "AAA" + expiry.format(java.time.format.DateTimeFormatter.ofPattern("yyMMdd")) +
