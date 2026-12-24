@@ -51,7 +51,7 @@ class PipelineDedupTest {
     }
 
     private fun pipeline(executor: TaskExecutor = queueingExecutor) =
-        PipelineService(runner, mock(), mock(), mock(), mock(), executor, executor, Clock.fixed(now, java.time.ZoneOffset.UTC))
+        PipelineService(runner, mock(), mock(), mock(), executor, executor, Clock.fixed(now, java.time.ZoneOffset.UTC))
 
     @Test
     fun `대기 중인 같은 잡과 거래일은 기존 runId와 함께 거절하고 다른 잡은 허용한다`() {

@@ -1,6 +1,5 @@
 package com.option.domain.user.service
 
-import com.option.domain.journal.repository.JournalRepository
 import com.option.domain.trading.repository.TradingJdbcRepository
 import com.option.domain.user.dto.request.LoginRequest
 import com.option.domain.user.dto.request.ReissueRequest
@@ -22,7 +21,6 @@ class AuthService(
     private val userRepository: UserRepository,
     private val passwordEncoder: PasswordEncoder,
     private val jwtTokenProvider: JwtTokenProvider,
-    private val journalRepository: JournalRepository,
     private val tradingRepository: TradingJdbcRepository,
 ) {
     // 회원가입
@@ -58,7 +56,6 @@ class AuthService(
         // 잠금 순서는 users → 거래 테이블. 조회보다 먼저 잠근다
         userRepository.lockForWithdraw(userId) ?: throw BusinessException(AuthErrorCode.USER_NOT_FOUND)
         val user = userRepository.findByIdOrNull(userId) ?: throw BusinessException(AuthErrorCode.USER_NOT_FOUND)
-        journalRepository.deleteByUserId(userId)
         tradingRepository.deleteAccountForWithdraw(userId)
         userRepository.delete(user)
     }

@@ -18,7 +18,7 @@ import jakarta.persistence.UniqueConstraint
 import org.hibernate.annotations.JdbcTypeCode
 import org.hibernate.type.SqlTypes
 
-// 종목별 기술적 분석 점수. 판단 기록이 이 행을 참조하므로 실채점 행은 고치거나 지우지 않는다
+// 종목별 기술적 분석 점수. 실채점 행은 고치거나 지우지 않는다
 // 거르고 세는 값은 열로, 지표 26개 값과 표는 jsonb로 둔다
 @Entity
 @Table(

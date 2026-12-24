@@ -4,7 +4,7 @@ import com.option.domain.model.entity.TaScore
 import org.springframework.data.jpa.repository.Query
 import org.springframework.data.repository.Repository
 
-// 실채점 행은 판단 기록이 참조해서 고치거나 지우지 않는다. 그래서 JpaRepository 대신 조회만 연다
+// 실채점 행은 고치거나 지우지 않는다. 그래서 JpaRepository 대신 조회만 연다
 // 저장은 TaScoreBatchRepository.insertAll로 한다
 interface TaScoreRepository : Repository<TaScore, Long> {
     fun findByPublicationIdAndSymbol(publicationId: Long, symbol: String): TaScore?
