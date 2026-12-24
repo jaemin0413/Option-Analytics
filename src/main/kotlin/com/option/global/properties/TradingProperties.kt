@@ -13,7 +13,7 @@ data class TradingProperties(
 
     data class Fill(val splitGuardRatio: Double = 0.40)
 
-    // 수량 매수·금액 매도를 접수할 때 최신가에 두는 여유
+    // 즉시 체결하지 않는 수량 매수·금액 매도를 접수할 때 최신가에 두는 여유
     data class Order(val bufferRatio: Double = 0.10) {
         init {
             require(bufferRatio >= 0 && bufferRatio < 1) { "bufferRatio는 0 이상 1 미만이어야 합니다" }

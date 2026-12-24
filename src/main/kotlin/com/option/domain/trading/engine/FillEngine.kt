@@ -2,8 +2,10 @@ package com.option.domain.trading.engine
 
 import com.option.domain.market.util.MarketTime
 import com.option.domain.model.calculator.ta.Grade
+import com.option.domain.trading.dto.OrderView
 import com.option.domain.trading.repository.FillJdbcRepository
 import com.option.domain.trading.repository.FillableOrder
+import com.option.domain.trading.repository.LatestBar
 import com.option.domain.trading.repository.LedgerEntry
 import com.option.domain.trading.repository.PositionKey
 import com.option.domain.trading.repository.SymbolHalt
@@ -29,6 +31,12 @@ import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.TreeMap
 import java.util.function.Supplier
+
+// 당일 첫 봉이 전일 종가에서 기준 비율 이상 벌어지면 분할로 의심한다
+internal fun isSplitSuspected(dayOpen: BigDecimal, previous: BigDecimal?, ratio: Double): Boolean {
+    if (previous == null || previous.signum() <= 0) return false
+    return (dayOpen - previous).abs() >= previous.multiply(BigDecimal.valueOf(ratio))
+}
 
 data class EngineResult(
     var filled: Int = 0,
@@ -61,6 +69,18 @@ class FillEngine(
         val result = forEachAccount(watermark) { accountId -> fillAccount(accountId, watermark).also { accountHook(accountId) } }
         if (result.splitGuardSkipped > 0) logger.warn("주식분할 의심으로 체결 보류 {}건", result.splitGuardSkipped)
         return result
+    }
+
+    fun fillNow(order: OrderView, bar: LatestBar) {
+        val fillable = FillableOrder(
+            order.id, order.accountId, order.symbol, order.side, order.amountCents, order.quantity, order.reservedCents,
+            order.reservedQuantity, bar.barAt, bar.price, bar.dayOpen, bar.previousClose, bar.publicationId, bar.grade,
+            order.acceptedAt, bar.halted, bar.splitCleared,
+        )
+        val sell = order.side == OrderSide.SELL
+        val plan = SettlementPlan(if (sell) repository.openLots(order.accountId, listOf(order.symbol)) else emptyList())
+        if (sell) settleSell(fillable, plan) else settleBuy(fillable, plan)
+        plan.save(repository, now())
     }
 
     // cutoff는 마지막 정규장 봉 시각(보통 15:59 ET)이다. 마감 시각을 넘기면 다음 거래일 주문까지 만료된다
@@ -113,7 +133,7 @@ class FillEngine(
     // 주문이 없어도 보유 종목의 분할은 잡아야 평가와 다음 매도가 틀어지지 않는다
     private fun haltHeldSplits(watermark: Instant) {
         val halts = repository.heldDayOpens(watermark)
-            .filter { isSplitSuspected(it.dayOpen, it.previousClose) }
+            .filter { isSplitSuspected(it.dayOpen, it.previousClose, properties.fill.splitGuardRatio) }
             .distinctBy { it.symbol }
             .map { splitHalt(it.symbol, it.barAt, it.previousClose!!, it.dayOpen) }
         if (repository.recordHalts(halts) > 0) logger.warn("주식분할 의심으로 보유 종목 정지 {}", halts.map { it.symbol })
@@ -127,7 +147,7 @@ class FillEngine(
         for (order in orders) {
             when {
                 order.halted || plan.isHalting(order.symbol) -> plan.holdSplitSuspect()
-                !order.splitCleared && isSplitSuspected(order.dayOpen, order.previousClose) ->
+                !order.splitCleared && isSplitSuspected(order.dayOpen, order.previousClose, properties.fill.splitGuardRatio) ->
                     plan.holdSplitSuspect(splitHalt(order.symbol, order.barAt, order.previousClose!!, order.dayOpen))
                 order.side == OrderSide.BUY -> settleBuy(order, plan)
                 else -> settleSell(order, plan)
@@ -163,12 +183,6 @@ class FillEngine(
 
     private fun calcSellCents(quantity: BigDecimal, price: BigDecimal): Long =
         quantity.multiply(price).movePointRight(2).setScale(0, RoundingMode.DOWN).longValueExact()
-
-    // 당일 첫 봉이 전일 종가에서 기준 비율 이상 벌어지면 분할로 의심한다
-    private fun isSplitSuspected(dayOpen: BigDecimal, previous: BigDecimal?): Boolean {
-        if (previous == null || previous.signum() <= 0) return false
-        return (dayOpen - previous).abs() >= previous.multiply(BigDecimal.valueOf(properties.fill.splitGuardRatio))
-    }
 
     private fun splitHalt(symbol: String, barAt: Instant, previous: BigDecimal, dayOpen: BigDecimal) = SymbolHalt(
         symbol = symbol,

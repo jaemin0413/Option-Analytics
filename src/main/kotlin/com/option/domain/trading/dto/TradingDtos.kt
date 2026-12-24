@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.DeserializationContext
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize
 import com.fasterxml.jackson.databind.deser.std.StdDeserializer
 import com.option.domain.model.calculator.ta.Grade
+import com.option.domain.trading.repository.LatestBar
 import com.option.domain.trading.vo.OrderSide
 import com.option.domain.trading.vo.OrderStatus
 import com.option.domain.trading.vo.OrderType
@@ -71,6 +72,7 @@ data class OrderCommand(
     val eligibleFrom: Instant,
     val orderType: OrderType = OrderType.MARKET,
     val limitPrice: BigDecimal? = null,
+    val immediate: LatestBar? = null,
 )
 
 object RequestHasher {

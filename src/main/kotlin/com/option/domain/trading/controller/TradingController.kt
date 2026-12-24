@@ -51,7 +51,9 @@ class TradingController(
 
     @Operation(summary = "주문 접수", description = "새 주문은 201, 같은 주문 ID 재시도는 200. 잔고 부족은 status REJECTED로 저장합니다. " +
         "orderType은 MARKET(기본) 또는 LIMIT이며 limitPrice는 LIMIT에만 필요합니다. " +
-        "LIMIT은 당일 유효하고 전량 체결만 합니다.")
+        "LIMIT은 당일 유효하고 전량 체결만 합니다. " +
+        "장중 MARKET은 당일의 새 분봉이 있고 정지·분할 의심이 아니면 그 종가로 바로 체결해 FILLED(부족하면 REJECTED)로 돌려줍니다. " +
+        "나머지는 OPEN으로 두고 분봉이 수집되면 체결합니다.")
     @PostMapping("/orders")
     fun placeOrder(
         @UserId userId: Long,
@@ -78,7 +80,7 @@ class TradingController(
         ApiResponse.ok(tradingService.getOrder(userId, clientOrderId))
 
     @Operation(summary = "주문 취소", description = "LIMIT은 대기 중이고 공개된 분봉이 체결 조건을 충족하기 전까지. " +
-        "MARKET은 체결 대상 분봉이 공개되기 전까지")
+        "MARKET은 즉시 체결되지 않은 대기 주문만, 체결 대상 분봉이 공개(16분 지연)되기 전까지")
     @DeleteMapping("/orders/{clientOrderId}")
     fun cancelOrder(@UserId userId: Long, @PathVariable clientOrderId: UUID): ApiResponse<OrderResponse> =
         ApiResponse.ok(tradingService.cancelOrder(userId, clientOrderId))
@@ -93,7 +95,9 @@ class TradingController(
     fun getSignalReport(@UserId userId: Long): ApiResponse<SignalReportResponse> =
         ApiResponse.ok(tradingService.getSignalReport(userId))
 
-    @Operation(summary = "지연 시세", description = "주문 화면용 15분 지연 가격과 등급. 체결 예정 시각은 정규장 기준이며 거래가 없는 분에는 늦어질 수 있습니다.")
+    @Operation(summary = "지연 시세", description = "주문 화면용 15분 지연 가격과 등급. 지금 시장가를 넣으면 바로 체결되는 경우 " +
+        "estimatedFillBarAt은 그 분봉, estimatedConfirmAt은 지금입니다. " +
+        "그 밖의 체결 예정 시각은 정규장 기준이며 거래가 없는 분에는 늦어질 수 있습니다.")
     @GetMapping("/quotes/{symbol}")
     fun getQuote(@UserId userId: Long, @PathVariable symbol: String): ApiResponse<QuoteResponse> {
         requireSymbol(symbol)
