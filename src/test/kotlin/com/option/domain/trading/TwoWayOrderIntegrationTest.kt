@@ -31,7 +31,6 @@ import java.time.Clock
 import java.time.ZoneOffset
 import java.util.UUID
 
-// 수량 매수와 금액 매도. 접수 시각은 T0, 체결 가능 시각은 T0+60초다
 class TwoWayOrderIntegrationTest : TradingTestSupport() {
     @Autowired lateinit var orderIntake: OrderIntake
     @Autowired lateinit var sessions: MarketSessionRepository
@@ -65,14 +64,14 @@ class TwoWayOrderIntegrationTest : TradingTestSupport() {
     // 최신가 10달러
     private fun quoted(cash: Long = 100_000) {
         account(1, cash = cash)
-        bar("AAA", T0.minusSeconds(60), "10")
+        bar("AAA", T0.minusSeconds(1200), "10")
     }
 
     // 10주를 100달러에 사 둔다. 남은 현금 90,000, 최신가 10달러
     private fun holding() {
         account(1)
-        accept(buy(1, 10_000, at = T0.minusSeconds(600)))
-        bar("AAA", T0.minusSeconds(480), "10")
+        accept(buy(1, 10_000, at = T0.minusSeconds(1800)))
+        bar("AAA", T0.minusSeconds(1680), "10")
         engine.fill(T0)
     }
 
@@ -176,7 +175,7 @@ class TwoWayOrderIntegrationTest : TradingTestSupport() {
     @Test
     fun `수량 매수의 체결 금액이 0센트면 예약을 모두 푼다`() {
         account(1)
-        bar("AAA", T0.minusSeconds(60), "1000000")
+        bar("AAA", T0.minusSeconds(1200), "1000000")
         val placed = buyQuantity("0.000001")
         assertThat(placed.reservedCents).isEqualTo(110)
 
@@ -241,7 +240,7 @@ class TwoWayOrderIntegrationTest : TradingTestSupport() {
         account(1)
         assertCode("T010") { buyQuantity("1") }
         assertCode("T010") { sellAmount(900) }
-        bar("AAA", T0.minusSeconds(60), "10")
+        bar("AAA", T0.minusSeconds(1200), "10")
         halt()
         assertCode("T011") { buyQuantity("1") }
         assertCode("T011") { sellAmount(900) }
@@ -267,7 +266,7 @@ class TwoWayOrderIntegrationTest : TradingTestSupport() {
         }
 
         // 최신가가 바뀌어 예약이 1달러에 못 미친다
-        bar("AAA", T0.minusSeconds(30), "1")
+        bar("AAA", T0.minusSeconds(1170), "1")
         assertReplayed()
         halt()
         assertReplayed()
@@ -301,9 +300,9 @@ class TwoWayOrderIntegrationTest : TradingTestSupport() {
 
         // 0.09주 * 11달러 = 99센트
         assertCode("T005") { buyQuantity("0.09") }
-        bar("AAA", T0.minusSeconds(30), "900000")
+        bar("AAA", T0.minusSeconds(1170), "900000")
         assertCode("T005") { buyQuantity("999999999999.999999") }
-        bar("AAA", T0.minusSeconds(20), "0.01")
+        bar("AAA", T0.minusSeconds(1160), "0.01")
         assertCode("T005") { sellAmount(Long.MAX_VALUE) }
         assertThat(count("trade_order")).isZero()
 
@@ -320,10 +319,10 @@ class TwoWayOrderIntegrationTest : TradingTestSupport() {
         val bought = buyQuantity("1")
         val amountBuy = place(OrderSide.BUY, 500).order!!
         // 최신가를 올려 1주만 예약한 뒤 10달러에 체결하면 1.8주가 필요하다
-        bar("AAA", T0.minusSeconds(30), "20")
+        bar("AAA", T0.minusSeconds(1170), "20")
         val overSell = sellAmount(1_800)
         // 최신가를 내려 550센트만 예약한 뒤 10달러에 체결하면 1000센트가 필요하다
-        bar("AAA", T0.minusSeconds(20), "5")
+        bar("AAA", T0.minusSeconds(1160), "5")
         val overBuy = buyQuantity("1")
         assertThat(position()).isEqualTo("10.000000" to "9.000000")
         assertReconciled()

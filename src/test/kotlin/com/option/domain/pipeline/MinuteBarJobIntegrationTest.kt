@@ -18,6 +18,7 @@ import com.option.domain.trading.buy
 import com.option.domain.trading.dto.OrderCommand
 import com.option.domain.trading.repository.FillJdbcRepository
 import com.option.domain.trading.service.TradingSymbolCache
+import com.option.domain.trading.vo.OrderType
 import com.option.global.properties.TradingProperties
 import com.option.support.FakeHttpApi.Reply
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.Test
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.mock
 import org.springframework.beans.factory.annotation.Autowired
+import java.math.BigDecimal
 import java.time.Clock
 import java.time.Instant
 import java.time.LocalDate
@@ -47,7 +49,6 @@ class MinuteBarJobIntegrationTest : TradingTestSupport() {
     private val path = "/v2/stocks/bars"
     private val today = LocalDate.of(2026, 12, 21)
 
-    // 2026-12-21 16:20 ET. 마지막 봉의 16분 지연과 5분 유예가 끝난 시각
     private val afterClose = Instant.parse("2026-12-21T21:20:00Z")
 
     @BeforeEach
@@ -137,7 +138,7 @@ class MinuteBarJobIntegrationTest : TradingTestSupport() {
     fun `한 종목의 마감 봉만 먼저 와도 다른 종목의 마감 봉을 유예 시간까지 기다린다`() {
         val lastBar = Instant.parse("2026-12-21T20:59:00Z")
         fakeAlpaca.once(path, bars(lastBar to 10))
-        run(afterClose.minusSeconds(60))
+        run(Instant.parse("2026-12-21T21:15:00Z"))
         assertThat(count("trade_order WHERE status = 'OPEN'")).isEqualTo(2)
 
         fakeAlpaca.once(path, bars(lastBar to 7, symbol = "ZZZ"))
@@ -147,6 +148,53 @@ class MinuteBarJobIntegrationTest : TradingTestSupport() {
             .containsExactly("FILLED", "FILLED")
         assertThat(jdbc.queryForObject("SELECT fill_price::text FROM trade_order WHERE symbol = 'ZZZ'", String::class.java))
             .isEqualTo("7.000000")
+        assertReconciled()
+    }
+
+    @Test
+    fun `마감 봉이 16시 18분에 와도 만료하지 않고 체결하며 봉이 없으면 16시 20분에 만료한다`() {
+        val order = lastMinuteOrder()
+        accept(buy(2, 500, "ZZZ", at = Instant.parse("2026-12-21T20:58:00Z")))
+        fakeAlpaca.on(path, bars())
+        run(Instant.parse("2026-12-21T21:16:00Z"))
+        run(Instant.parse("2026-12-21T21:17:00Z"))
+        assertThat(row(order)["status"]).isEqualTo("OPEN")
+
+        fakeAlpaca.once(path, bars(Instant.parse("2026-12-21T20:59:00Z") to 7))
+        run(Instant.parse("2026-12-21T21:18:00Z"))
+        assertThat(row(order)["status"]).isEqualTo("FILLED")
+        assertThat(row(order)["fill_price"].toString()).isEqualTo("7.000000")
+
+        run(Instant.parse("2026-12-21T21:19:00Z"))
+        assertThat(count("trade_order WHERE status = 'EXPIRED'")).isZero()
+        run(afterClose)
+        assertThat(count("trade_order WHERE symbol = 'ZZZ' AND status = 'EXPIRED'")).isEqualTo(2)
+        assertReconciled()
+    }
+
+    @Test
+    fun `마감 봉의 보정 저가를 재수집으로 고치고 지정가를 체결한다`() {
+        account(2)
+        val lastBar = Instant.parse("2026-12-21T20:59:00Z")
+        val order = buy(2, 900, at = lastBar.minusSeconds(60)).copy(orderType = OrderType.LIMIT, limitPrice = BigDecimal("9"))
+        accept(order)
+        fakeAlpaca.once(path, Reply(body =
+            """{"bars":{"AAA":[{"t":"$lastBar","o":10,"h":10,"c":10,"v":1}]},"next_page_token":null}""",
+        ))
+        run(lastBar.plusSeconds(16 * 60))
+        assertThat(row(order)["status"]).isEqualTo("OPEN")
+
+        fakeAlpaca.once(path, Reply(body =
+            """{"bars":{"AAA":[{"t":"$lastBar","o":10,"h":11,"l":8,"c":10,"v":1}]},"next_page_token":null}""",
+        ))
+        assertThat(run(lastBar.plusSeconds(17 * 60)).status).isEqualTo(RunStatus.SUCCESS)
+
+        val stored = minuteBars.findBars("AAA", lastBar).single()
+        assertThat(stored.lowPrice).isEqualByComparingTo("8")
+        assertThat(stored.lowReported).isTrue()
+        assertThat(stored.highPrice).isEqualByComparingTo("10")
+        assertThat(row(order)["status"]).isEqualTo("FILLED")
+        assertThat(row(order)["fill_price"].toString()).isEqualTo("9.000000")
         assertReconciled()
     }
 

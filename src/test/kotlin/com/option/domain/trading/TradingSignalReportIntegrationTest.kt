@@ -182,7 +182,7 @@ class TradingSignalReportIntegrationTest : TradingTestSupport() {
         assertThat(daily["grade"].asText()).isEqualTo("UP")
         assertThat(daily["publicationId"].asLong()).isEqualTo(publication)
         assertThat(Instant.parse(daily["estimatedFillBarAt"].asText())).isEqualTo(now.plusSeconds(3600))
-        assertThat(Instant.parse(daily["estimatedConfirmAt"].asText())).isEqualTo(now.plusSeconds(3600 + 21 * 60))
+        assertThat(Instant.parse(daily["estimatedConfirmAt"].asText())).isEqualTo(now.plusSeconds(3600 + 17 * 60))
 
         sessions.deleteAll()
         session(now.minusSeconds(3600), now.plusSeconds(3600))
@@ -193,7 +193,7 @@ class TradingSignalReportIntegrationTest : TradingTestSupport() {
         assertThat(minute["delayedPrice"].asDouble()).isEqualTo(11.0)
         assertThat(Instant.parse(minute["barAt"].asText())).isEqualTo(T0)
         assertThat(minute["halted"].asBoolean()).isTrue()
-        assertThat(Instant.parse(minute["estimatedFillBarAt"].asText())).isBetween(now, now.plusSeconds(180))
+        assertThat(Instant.parse(minute["estimatedFillBarAt"].asText())).isBetween(now.minusSeconds(960), now.minusSeconds(780))
     }
 
     @Test

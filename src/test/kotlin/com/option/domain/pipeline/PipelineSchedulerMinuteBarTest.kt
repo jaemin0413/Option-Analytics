@@ -40,7 +40,7 @@ class PipelineSchedulerMinuteBarTest {
     }
 
     @Test
-    fun `분봉 작업 종료에는 마지막 봉 지연과 정산 유예 및 재시도 시간을 포함한다`() {
+    fun `분봉 작업 종료에는 마지막 봉 지연과 만료 유예 및 재시도 시간을 포함한다`() {
         val expected = mapOf(
             "2026-12-23T09:45" to false, "2026-12-23T09:46" to true,
             "2026-12-23T16:25" to true, "2026-12-23T16:26" to false,

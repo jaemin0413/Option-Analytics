@@ -35,7 +35,7 @@ class PipelineScheduler(
 ) {
     private val logger = LoggerFactory.getLogger(javaClass)
 
-    // 마지막 봉을 정산할 수 있게 된 뒤에도 재시도할 시간을 남긴다
+    // 마감 주문을 만료할 수 있게 된 뒤에도 재시도할 시간을 남긴다
     @Scheduled(cron = "0 * * * * *", zone = "America/New_York")
     fun runMinuteBars() {
         val now = clock.instant().truncatedTo(ChronoUnit.MINUTES)
@@ -45,8 +45,8 @@ class PipelineScheduler(
         val openAt = tradingCalendarService.openAt(session) ?: return
         if (delayedNow.isBefore(openAt)) return
         val closeAt = tradingCalendarService.closeAt(session) ?: return
-        val lastSettlement = closeAt.minusSeconds(60).plus(timing.settlementDelayMinutes, ChronoUnit.MINUTES)
-        if (now.isAfter(lastSettlement.plus(5, ChronoUnit.MINUTES))) return
+        val lastExpiry = closeAt.minusSeconds(60).plus(timing.expiryDelayMinutes, ChronoUnit.MINUTES)
+        if (now.isAfter(lastExpiry.plus(5, ChronoUnit.MINUTES))) return
         guarded(minuteBarJob.name) { pipelineService.runNow(minuteBarJob, session) }
     }
 

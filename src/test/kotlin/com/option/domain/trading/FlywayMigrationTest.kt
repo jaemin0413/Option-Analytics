@@ -49,20 +49,20 @@ class FlywayMigrationTest {
     )
 
     @Test
-    fun `빈 DB에는 V1부터 V4까지 적용되고 다시 돌려도 변화가 없다`() {
+    fun `빈 DB에는 V1부터 V5까지 적용되고 다시 돌려도 변화가 없다`() {
         val url = url("fresh")
 
-        assertThat(migrate(url).migrationsExecuted).isEqualTo(4)
+        assertThat(migrate(url).migrationsExecuted).isEqualTo(5)
         assertThat(migrate(url).migrationsExecuted).isZero()
 
         connect("fresh").use {
             assertThat(it.tradingTables()).isEqualTo(tables)
-            assertThat(it.strings("SELECT version FROM flyway_schema_history ORDER BY installed_rank")).containsExactly("1", "2", "3", "4")
+            assertThat(it.strings("SELECT version FROM flyway_schema_history ORDER BY installed_rank")).containsExactly("1", "2", "3", "4", "5")
         }
     }
 
     @Test
-    fun `JPA 테이블이 있는 DB는 V0 베이스라인 뒤 V1부터 V4까지 적용하고 판단 기록만 지운다`() {
+    fun `JPA 테이블이 있는 DB는 V0 베이스라인 뒤 V1부터 V5까지 적용하고 판단 기록만 지운다`() {
         val url = url("legacy")
         connect("legacy").use {
             it.createStatement().execute(
@@ -77,11 +77,11 @@ class FlywayMigrationTest {
             )
         }
 
-        assertThat(migrate(url).migrationsExecuted).isEqualTo(4)
+        assertThat(migrate(url).migrationsExecuted).isEqualTo(5)
 
         connect("legacy").use {
             assertThat(it.strings("SELECT version || ':' || type FROM flyway_schema_history ORDER BY installed_rank"))
-                .containsExactly("0:BASELINE", "1:SQL", "2:SQL", "3:SQL", "4:SQL")
+                .containsExactly("0:BASELINE", "1:SQL", "2:SQL", "3:SQL", "4:SQL", "5:SQL")
             assertThat(it.strings("SELECT to_regclass('journal') IS NULL")).containsExactly("t")
             assertThat(it.tradingTables()).isEqualTo(tables)
             assertThat(it.strings("SELECT email FROM users")).containsExactly("legacy@example.com")
@@ -90,12 +90,12 @@ class FlywayMigrationTest {
     }
 
     @Test
-    fun `V1만 적용한 DB에는 V2부터 V4까지 더 적용하고 데이터를 남긴다`() {
+    fun `V1만 적용한 DB에는 V2부터 V5까지 더 적용하고 데이터를 남긴다`() {
         val url = url("upgrade")
         flyway(url).target("1").load().migrate()
         connect("upgrade").use { it.createStatement().execute("INSERT INTO trading_account (account_id, cash_available) VALUES (1, 100)") }
 
-        assertThat(migrate(url).migrationsExecuted).isEqualTo(3)
+        assertThat(migrate(url).migrationsExecuted).isEqualTo(4)
 
         connect("upgrade").use {
             assertThat(it.tradingTables()).isEqualTo(tables)
@@ -119,6 +119,8 @@ class FlywayMigrationTest {
         connect("backfill").use {
             assertThat(it.strings("SELECT concat_ws(',', symbol, high_price, low_price, volume) FROM minute_bar ORDER BY symbol"))
                 .containsExactly("DOWN,12.000000,10.000000,0", "UP,12.000000,10.000000,0")
+            assertThat(it.strings("SELECT COUNT(*) FROM minute_bar WHERE high_reported IS NULL AND low_reported IS NULL"))
+                .containsExactly("2")
         }
     }
 
@@ -135,7 +137,7 @@ class FlywayMigrationTest {
             it.createStatement().execute(insert("side, quantity", "'SELL', 1.5", 2))
         }
 
-        assertThat(migrate(url).migrationsExecuted).isEqualTo(1)
+        assertThat(migrate(url).migrationsExecuted).isEqualTo(2)
 
         connect("reserved").use {
             assertThat(
@@ -165,6 +167,34 @@ class FlywayMigrationTest {
             ).forEach { (columns, values) ->
                 assertThatThrownBy { run(insert(columns, values, 5)) }.`as`(columns).hasMessageContaining("trade_order_reservation_check")
             }
+        }
+    }
+
+    @Test
+    fun `V5는 기존 주문을 MARKET으로 두고 지정가가 LIMIT에만 있게 한다`() {
+        val url = url("ordertype")
+        flyway(url).target("4").load().migrate()
+        fun insert(columns: String, values: String, id: Int) =
+            "INSERT INTO trade_order (account_id, client_order_id, request_hash, symbol, side, amount_cents, reserved_cents, status, " +
+                "accepted_at, eligible_from$columns) VALUES (1, '00000000-0000-0000-0000-00000000000$id', 'h', 'AAA', 'BUY', 100, 100, " +
+                "'OPEN', now(), now()$values)"
+        connect("ordertype").use {
+            it.createStatement().execute("INSERT INTO trading_account (account_id, cash_available) VALUES (1, 100)")
+            it.createStatement().execute(insert("", "", 1))
+        }
+
+        assertThat(migrate(url).migrationsExecuted).isEqualTo(1)
+
+        connect("ordertype").use {
+            fun run(sql: String) = it.createStatement().execute(sql)
+            assertThat(it.strings("SELECT concat_ws(',', order_type, COALESCE(limit_price::text, '-')) FROM trade_order"))
+                .containsExactly("MARKET,-")
+            run(insert(", order_type, limit_price", ", 'LIMIT', 1.5", 2))
+            listOf("'LIMIT', NULL", "'LIMIT', 0", "'LIMIT', -1", "'MARKET', 1").forEach { values ->
+                assertThatThrownBy { run(insert(", order_type, limit_price", ", $values", 3)) }.`as`(values)
+                    .hasMessageContaining("trade_order_limit_price_check")
+            }
+            assertThatThrownBy { run(insert(", order_type", ", 'STOP'", 3)) }.hasMessageContaining("trade_order_order_type_check")
         }
     }
 

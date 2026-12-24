@@ -9,6 +9,7 @@ import com.option.domain.trading.dto.PositionView
 import com.option.domain.trading.vo.LedgerEventType
 import com.option.domain.trading.vo.OrderSide
 import com.option.domain.trading.vo.OrderStatus
+import com.option.domain.trading.vo.OrderType
 import com.option.domain.trading.vo.RejectReason
 import com.option.domain.trading.vo.SignalType
 import com.option.global.apiPayLoad.error.TradingErrorCode
@@ -119,6 +120,8 @@ class TradingJdbcRepository(private val jdbc: JdbcTemplate) {
                 reservedCents = it.reservedCents,
                 reservedQuantity = it.reservedQuantity,
                 referencePrice = it.referencePrice,
+                orderType = it.orderType,
+                limitPrice = it.limitPrice,
             )
         }
 
@@ -141,18 +144,19 @@ class TradingJdbcRepository(private val jdbc: JdbcTemplate) {
     private fun insertNew(commands: List<OrderCommand>): Map<Pair<Long, UUID>, Long> {
         val rows = commands.joinToString {
             "(?::bigint, ?::uuid, ?::varchar, ?::varchar, ?::varchar, ?::bigint, ?::numeric, ?::bigint, ?::numeric, ?::numeric, " +
-                "?::timestamptz, ?::timestamptz)"
+                "?::timestamptz, ?::timestamptz, ?::varchar, ?::numeric)"
         }
         // FOR KEY SHARE: 탈퇴와 겹치면 기다렸다가 FK 오류 대신 계좌 없음으로 끝난다
         val sql = """
             WITH input (account_id, client_order_id, request_hash, symbol, side, amount_cents, quantity,
-                        reserved_cents, reserved_quantity, reference_price, accepted_at, eligible_from)
+                        reserved_cents, reserved_quantity, reference_price, accepted_at, eligible_from, order_type, limit_price)
                 AS (VALUES $rows)
             INSERT INTO trade_order
                 (account_id, client_order_id, request_hash, symbol, side, amount_cents, quantity,
-                 reserved_cents, reserved_quantity, reference_price, status, accepted_at, eligible_from)
+                 reserved_cents, reserved_quantity, reference_price, status, accepted_at, eligible_from, order_type, limit_price)
             SELECT i.account_id, i.client_order_id, i.request_hash, i.symbol, i.side, i.amount_cents, i.quantity,
-                   i.reserved_cents, i.reserved_quantity, i.reference_price, 'OPEN', i.accepted_at, i.eligible_from
+                   i.reserved_cents, i.reserved_quantity, i.reference_price, 'OPEN', i.accepted_at, i.eligible_from,
+                   i.order_type, i.limit_price
             FROM input i JOIN trading_account a ON a.account_id = i.account_id
             ORDER BY i.account_id, i.client_order_id
             FOR KEY SHARE OF a
@@ -174,6 +178,8 @@ class TradingJdbcRepository(private val jdbc: JdbcTemplate) {
                 ps.setBigDecimal(++i, it.referencePrice)
                 ps.setInstant(++i, it.acceptedAt)
                 ps.setInstant(++i, it.eligibleFrom)
+                ps.setString(++i, it.orderType.name)
+                ps.setBigDecimal(++i, it.limitPrice)
             }
         }
         val mapper = RowMapper { rs, _ ->
@@ -245,18 +251,32 @@ class TradingJdbcRepository(private val jdbc: JdbcTemplate) {
         val now = nowProvider()
         val order = findOrder(accountId, clientOrderId) ?: throw BusinessException(TradingErrorCode.ORDER_NOT_FOUND)
         if (order.status != OrderStatus.OPEN) throw BusinessException(TradingErrorCode.ORDER_NOT_CANCELLABLE)
-        if (!now.isBefore(cancelDeadlineFn(order.eligibleFrom))) throw BusinessException(TradingErrorCode.CANCEL_DEADLINE_PASSED)
+        if (order.orderType == OrderType.MARKET && !now.isBefore(cancelDeadlineFn(order.eligibleFrom))) {
+            throw BusinessException(TradingErrorCode.CANCEL_DEADLINE_PASSED)
+        }
 
+        // 지정가 주문은 정산을 기다리는 중이어도 공개된 분봉이 체결 조건을 충족하면 취소를 막는다.
         val updated = jdbc.update(
             { connection ->
-                connection.prepareStatement("UPDATE trade_order SET status = 'CANCELLED', closed_at = ? WHERE id = ? AND status = 'OPEN'")
-                    .apply {
-                        setInstant(1, now)
-                        setLong(2, order.id)
-                    }
+                connection.prepareStatement(
+                    """
+                    UPDATE trade_order o SET status = 'CANCELLED', closed_at = ?
+                    WHERE o.id = ? AND o.status = 'OPEN'
+                      AND (o.order_type = 'MARKET' OR NOT EXISTS (
+                          SELECT 1 FROM minute_bar b WHERE $ORDER_BAR_ELIGIBLE AND $ORDER_BAR_NOT_HALTED
+                      ))
+                    """.trimIndent(),
+                ).apply {
+                    setInstant(1, now)
+                    setLong(2, order.id)
+                }
             },
         )
-        if (updated != 1) throw BusinessException(TradingErrorCode.ORDER_NOT_CANCELLABLE)
+        if (updated != 1) {
+            val error = if (order.orderType == OrderType.LIMIT) TradingErrorCode.CANCEL_DEADLINE_PASSED
+                else TradingErrorCode.ORDER_NOT_CANCELLABLE
+            throw BusinessException(error)
+        }
 
         if (order.side == OrderSide.BUY) {
             val amount = order.reservedCents!!
@@ -322,6 +342,8 @@ class TradingJdbcRepository(private val jdbc: JdbcTemplate) {
             reservedCents = rs.getObject("reserved_cents") as Long?,
             reservedQuantity = rs.getBigDecimal("reserved_quantity"),
             referencePrice = rs.getBigDecimal("reference_price"),
+            orderType = OrderType.valueOf(rs.getString("order_type")),
+            limitPrice = rs.getBigDecimal("limit_price"),
         )
     }
 }

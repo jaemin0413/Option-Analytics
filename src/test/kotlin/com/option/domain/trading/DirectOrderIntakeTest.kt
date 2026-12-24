@@ -23,7 +23,7 @@ class DirectOrderIntakeTest {
         val repository = mock<TradingJdbcRepository>()
         val transactionManager = mock<PlatformTransactionManager>()
         whenever(transactionManager.getTransaction(any())).thenThrow(CannotCreateTransactionException("pool exhausted"))
-        val intake = DirectOrderIntake(repository, SimpleMeterRegistry(), TradingProperties(), transactionManager)
+        val intake = DirectOrderIntake(repository, mock(), mock(), SimpleMeterRegistry(), TradingProperties(), transactionManager)
 
         assertThatThrownBy { intake.submit(buy(1, 100)) }
             .isInstanceOfSatisfying(BusinessException::class.java) { assertThat(it.errorCode).isEqualTo(TradingErrorCode.INTAKE_TIMEOUT) }
