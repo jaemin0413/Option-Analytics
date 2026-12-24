@@ -10,7 +10,7 @@ import org.springframework.stereotype.Repository
 import java.time.Clock
 
 // 발표마다 종목 수백 행, 백테스트는 수십만 행이라 jpa의 saveAll 대신 한 번에 모아서 보낸다
-// 실채점 행은 판단 기록이 참조해서 고치거나 지우는 메서드를 두지 않는다. 지우는 건 백테스트 행뿐이다
+// 실채점 행은 고치거나 지우는 메서드를 두지 않는다. 지우는 건 백테스트 행뿐이다
 // 컬럼 추가 시 TaScore와 이 SQL을 같이 수정
 @Repository
 class TaScoreBatchRepository(

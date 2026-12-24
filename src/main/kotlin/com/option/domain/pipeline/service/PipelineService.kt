@@ -5,7 +5,6 @@ import com.option.domain.collection.service.JobRunner
 import com.option.domain.collection.service.RunContext
 import com.option.domain.collection.vo.RunStatus
 import com.option.domain.collection.vo.Trigger
-import com.option.domain.journal.service.JournalService
 import com.option.domain.market.service.TradingCalendarService
 import com.option.domain.market.util.MarketTime
 import com.option.domain.model.service.HitRateService
@@ -32,7 +31,6 @@ import java.util.concurrent.RejectedExecutionException
 class PipelineService(
     private val jobRunner: JobRunner,
     private val publishService: PublishService,
-    private val journalService: JournalService,
     private val hitRateService: HitRateService,
     private val tradingCalendarService: TradingCalendarService,
     @Qualifier("backgroundExecutor") private val backgroundExecutor: TaskExecutor,
@@ -143,7 +141,7 @@ class PipelineService(
         }
     }
 
-    // 발표를 확정하고 발표 전에 저장된 판단 기록에 그 발표를 붙인다
+    // 발표를 확정한다
     // shortcut: 같은 프로세스 안에서만 거래일별로 직렬화한다, 다중 인스턴스가 되면 DB 잠금이나 상태 조건부 갱신으로 바꾼다
     fun publish(session: LocalDate) {
         // 쓰는 쪽이 없으면 잠금을 지워 거래일마다 쌓이지 않게 한다. 다른 거래일끼리는 서로 막지 않는다
@@ -152,9 +150,8 @@ class PipelineService(
             synchronized(lock) {
                 warnUnconfirmedInputs(session)
                 publishService.publish(session)
-                // 늦게 공개된 날이 이미 계산된 과거 성적에서 빠지지 않게 한다. 판단 기록이 실패해도 비운다
+                // 늦게 공개된 날이 이미 계산된 과거 성적에서 빠지지 않게 한다
                 hitRateService.clearCache(HitRateMode.LIVE)
-                journalService.attachPublication(session)
             }
         } finally {
             publishLocks.compute(session) { _, held -> if (--held!!.users == 0) null else held }
