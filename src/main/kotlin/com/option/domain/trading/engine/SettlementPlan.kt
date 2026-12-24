@@ -9,6 +9,8 @@ import com.option.domain.trading.repository.PositionChange
 import com.option.domain.trading.repository.PositionKey
 import com.option.domain.trading.repository.SymbolHalt
 import com.option.domain.trading.vo.LedgerEventType
+import com.option.domain.trading.vo.OrderSide
+import com.option.domain.trading.vo.RejectReason
 import com.option.domain.trading.vo.SignalType
 import java.math.BigDecimal
 import java.math.RoundingMode
@@ -20,7 +22,7 @@ internal class SettlementPlan(openLots: List<Lot>) {
     // 종목별 FIFO 대기열. openLots는 FIFO 순서로 들어온다
     private val lots = openLots.groupBy { it.symbol }.mapValuesTo(HashMap()) { ArrayDeque(it.value) }
     private val filled = mutableListOf<FilledOrder>()
-    private val zeroFills = mutableListOf<Long>()
+    private val rejections = mutableListOf<Pair<Long, RejectReason>>()
     private val positions = TreeMap<PositionKey, PositionChange>()
     private val newLots = LinkedHashMap<Long, Lot>()
     private val changedLots = LinkedHashMap<Long, Lot>()
@@ -36,25 +38,30 @@ internal class SettlementPlan(openLots: List<Lot>) {
         if (halt != null) halts.putIfAbsent(halt.symbol, halt)
     }
 
-    fun rejectZeroFill(order: FillableOrder) {
-        val amount = order.amountCents!!
-        zeroFills += order.id
-        ledger += LedgerEntry(order.accountId, order.id, LedgerEventType.CANCEL_RELEASE, amount, -amount)
+    // 예약을 모두 푼다. 매도는 현금이 움직이지 않아 원장이 없다
+    fun reject(order: FillableOrder, reason: RejectReason) {
+        rejections += order.id to reason
+        if (order.side == OrderSide.BUY) {
+            val reserved = order.reservedCents!!
+            ledger += LedgerEntry(order.accountId, order.id, LedgerEventType.CANCEL_RELEASE, reserved, -reserved)
+        } else {
+            movePosition(order, PositionChange(released = order.reservedQuantity!!))
+        }
     }
 
     fun fillBuy(order: FillableOrder, quantity: BigDecimal, cents: Long, signal: SignalType) {
-        val amount = order.amountCents!!
+        val reserved = order.reservedCents!!
         val lot = Lot(order.id, order.accountId, order.symbol, signal, cents, quantity, cents, 0, order.barAt, order.acceptedAt)
         addFilled(order, quantity, cents, signal)
         movePosition(order, PositionChange(bought = quantity))
         newLots[order.id] = lot
         enqueue(lot)
-        ledger += LedgerEntry(order.accountId, order.id, LedgerEventType.FILL_BUY, amount - cents, -amount)
+        ledger += LedgerEntry(order.accountId, order.id, LedgerEventType.FILL_BUY, reserved - cents, -reserved)
     }
 
     fun fillSell(order: FillableOrder, quantity: BigDecimal, cents: Long, signal: SignalType) {
         addFilled(order, quantity, cents, signal)
-        movePosition(order, PositionChange(sold = quantity))
+        movePosition(order, PositionChange(sold = quantity, released = order.reservedQuantity!!))
         // 이번에 만든 lot은 insert할 때 최신 잔량이 저장된다
         consumeFifo(order.symbol, quantity, cents).filterNot { it.orderId in newLots }.forEach { changedLots[it.orderId] = it }
         ledger += LedgerEntry(order.accountId, order.id, LedgerEventType.FILL_SELL, cents, 0)
@@ -62,7 +69,7 @@ internal class SettlementPlan(openLots: List<Lot>) {
 
     fun save(repository: FillJdbcRepository, closedAt: Instant) {
         repository.markFilled(filled, closedAt)
-        repository.markZeroFill(zeroFills, closedAt)
+        repository.markRejected(rejections, closedAt)
         repository.applyPositions(positions)
         repository.insertLots(newLots.values.toList())
         repository.updateLots(changedLots.values.toList())
@@ -70,7 +77,7 @@ internal class SettlementPlan(openLots: List<Lot>) {
         repository.recordHalts(halts.values.toList())
     }
 
-    fun toResult() = EngineResult(filled = filled.size, rejected = zeroFills.size, splitGuardSkipped = splitGuardSkipped)
+    fun toResult() = EngineResult(filled = filled.size, rejected = rejections.size, splitGuardSkipped = splitGuardSkipped)
 
     private fun addFilled(order: FillableOrder, quantity: BigDecimal, cents: Long, signal: SignalType) {
         filled += FilledOrder(order.id, order.barAt, order.openPrice, quantity, cents, order.publicationId, signal)
@@ -78,7 +85,7 @@ internal class SettlementPlan(openLots: List<Lot>) {
 
     private fun movePosition(order: FillableOrder, change: PositionChange) {
         positions.merge(PositionKey(order.accountId, order.symbol), change) { old, new ->
-            PositionChange(old.bought + new.bought, old.sold + new.sold)
+            PositionChange(old.bought + new.bought, old.sold + new.sold, old.released + new.released)
         }
     }
 

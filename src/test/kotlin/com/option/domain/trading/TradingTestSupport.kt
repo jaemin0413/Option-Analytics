@@ -27,7 +27,11 @@ fun sell(accountId: Long, quantity: String, symbol: String = "AAA", at: Instant 
     command(accountId, symbol, OrderSide.SELL, null, BigDecimal(quantity).setScale(6), at, id)
 
 private fun command(accountId: Long, symbol: String, side: OrderSide, cents: Long?, quantity: BigDecimal?, at: Instant, id: UUID) =
-    OrderCommand(accountId, id, RequestHasher.hash(accountId, symbol, side, cents, quantity), symbol, side, cents, quantity, at, at.plusSeconds(60))
+    OrderCommand(
+        accountId, id, RequestHasher.hash(accountId, symbol, side, cents, quantity), symbol, side, cents, quantity,
+        // 금액 매수와 수량 매도는 요청값이 곧 예약이다
+        reservedCents = cents, reservedQuantity = quantity, referencePrice = null, acceptedAt = at, eligibleFrom = at.plusSeconds(60),
+    )
 
 abstract class TradingTestSupport : IntegrationTest() {
     @Autowired lateinit var jdbc: JdbcTemplate

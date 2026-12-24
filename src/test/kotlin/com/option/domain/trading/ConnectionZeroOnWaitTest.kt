@@ -3,7 +3,6 @@ package com.option.domain.trading
 import com.option.domain.trading.dto.OrderAcceptOutcome
 import com.option.domain.trading.intake.OrderIntake
 import com.option.global.security.jwt.JwtTokenProvider
-import com.option.support.IntegrationTest
 import com.zaxxer.hikari.HikariDataSource
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
@@ -24,7 +23,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.sql.DataSource
 
-class ConnectionZeroOnWaitTest : IntegrationTest() {
+class ConnectionZeroOnWaitTest : TradingTestSupport() {
     @Autowired lateinit var mockMvc: MockMvc
     @Autowired lateinit var jwt: JwtTokenProvider
     @Autowired lateinit var dataSource: DataSource
@@ -42,11 +41,14 @@ class ConnectionZeroOnWaitTest : IntegrationTest() {
         }.whenever(intake).submit(any())
         val token = jwt.createAccessToken(1)
         val pool = Executors.newFixedThreadPool(20)
+        // 수량 매수와 금액 매도는 접수 전에 최신가를 읽는다
+        bar("AAA", T0, "10")
+        val bodies = listOf(""""side":"BUY","amountCents":100""", """"side":"BUY","quantity":1""", """"side":"SELL","amountCents":100""")
 
         try {
-            val requests = (1..20).map {
+            val requests = (1..20).map { n ->
                 pool.submit<Int> {
-                    val body = """{"clientOrderId":"${UUID.randomUUID()}","symbol":"AAA","side":"BUY","amountCents":100}"""
+                    val body = """{"clientOrderId":"${UUID.randomUUID()}","symbol":"AAA",${bodies[n % 3]}}"""
                     val started = mockMvc.perform(
                         post("/api/trading/orders").header(HttpHeaders.AUTHORIZATION, "Bearer $token")
                             .contentType(MediaType.APPLICATION_JSON).content(body),

@@ -13,11 +13,11 @@ GROUP BY a.account_id
 HAVING a.cash_reserved <> COALESCE(SUM(l.reserved_delta), 0);
 
 -- R2: 예약 현금 = OPEN 매수 주문 합
-SELECT a.account_id, a.cash_reserved, COALESCE(SUM(o.amount_cents), 0) AS open_buy
+SELECT a.account_id, a.cash_reserved, COALESCE(SUM(o.reserved_cents), 0) AS open_buy
 FROM trading_account a
 LEFT JOIN trade_order o ON o.account_id = a.account_id AND o.status = 'OPEN' AND o.side = 'BUY'
 GROUP BY a.account_id
-HAVING a.cash_reserved <> COALESCE(SUM(o.amount_cents), 0);
+HAVING a.cash_reserved <> COALESCE(SUM(o.reserved_cents), 0);
 
 -- R3-A: 보유 수량 = lot 잔량 합
 SELECT account_id, symbol, p.quantity, l.lot_quantity
@@ -31,7 +31,7 @@ WHERE COALESCE(p.quantity, 0) <> COALESCE(l.lot_quantity, 0);
 SELECT account_id, symbol, p.reserved_quantity, o.open_sell
 FROM trade_position p
 FULL JOIN (
-    SELECT account_id, symbol, SUM(quantity) AS open_sell
+    SELECT account_id, symbol, SUM(reserved_quantity) AS open_sell
     FROM trade_order WHERE status = 'OPEN' AND side = 'SELL' GROUP BY account_id, symbol
 ) o USING (account_id, symbol)
 WHERE COALESCE(p.reserved_quantity, 0) <> COALESCE(o.open_sell, 0);
@@ -71,25 +71,28 @@ FULL JOIN (SELECT * FROM cash_ledger WHERE event_type IN ('FILL_BUY', 'FILL_SELL
 WHERE o.id IS NULL OR l.order_id IS NULL
    OR o.account_id IS DISTINCT FROM l.account_id
    OR l.event_type IS DISTINCT FROM 'FILL_' || o.side
-   OR (o.side = 'BUY' AND (o.fill_quantity IS DISTINCT FROM trunc((o.amount_cents::numeric / 100) / o.fill_price, 6)
+   OR (o.side = 'BUY' AND (o.fill_quantity IS DISTINCT FROM COALESCE(o.quantity, trunc((o.amount_cents::numeric / 100) / o.fill_price, 6))
        OR o.fill_cents IS DISTINCT FROM round(o.fill_quantity * o.fill_price * 100)::bigint
-       OR l.reserved_delta IS DISTINCT FROM -o.amount_cents
+       OR o.fill_cents > o.reserved_cents
+       OR l.reserved_delta IS DISTINCT FROM -o.reserved_cents
        OR l.available_delta + l.reserved_delta IS DISTINCT FROM -o.fill_cents))
-   OR (o.side = 'SELL' AND (o.fill_quantity IS DISTINCT FROM o.quantity
-       OR o.fill_cents IS DISTINCT FROM trunc(o.quantity * o.fill_price * 100)::bigint
+   OR (o.side = 'SELL' AND (o.fill_quantity IS DISTINCT FROM COALESCE(o.quantity, trunc((o.amount_cents::numeric / 100) / o.fill_price, 6))
+       OR o.fill_quantity > o.reserved_quantity
+       OR o.fill_cents IS DISTINCT FROM trunc(o.fill_quantity * o.fill_price * 100)::bigint
        OR l.reserved_delta IS DISTINCT FROM 0
        OR l.available_delta IS DISTINCT FROM o.fill_cents));
 
 -- R4-B: 주문 상태별로 있어야 할 원장만 정확한 계좌와 금액으로 있다
 WITH expected (order_id, account_id, event_type, available_delta, reserved_delta) AS (
-    SELECT id, account_id, 'RESERVE', -amount_cents, amount_cents FROM trade_order
-    WHERE side = 'BUY' AND (status IN ('OPEN', 'FILLED', 'CANCELLED', 'EXPIRED') OR reject_reason = 'ZERO_FILL')
+    SELECT id, account_id, 'RESERVE', -reserved_cents, reserved_cents FROM trade_order
+    WHERE side = 'BUY' AND (status IN ('OPEN', 'FILLED', 'CANCELLED', 'EXPIRED') OR reject_reason IN ('ZERO_FILL', 'PRICE_BUFFER_EXCEEDED'))
     UNION ALL
-    SELECT id, account_id, CASE status WHEN 'EXPIRED' THEN 'EXPIRE_RELEASE' ELSE 'CANCEL_RELEASE' END, amount_cents, -amount_cents
+    SELECT id, account_id, CASE status WHEN 'EXPIRED' THEN 'EXPIRE_RELEASE' ELSE 'CANCEL_RELEASE' END, reserved_cents, -reserved_cents
     FROM trade_order
-    WHERE side = 'BUY' AND (status IN ('CANCELLED', 'EXPIRED') OR (status = 'REJECTED' AND reject_reason = 'ZERO_FILL'))
+    WHERE side = 'BUY' AND (status IN ('CANCELLED', 'EXPIRED')
+        OR (status = 'REJECTED' AND reject_reason IN ('ZERO_FILL', 'PRICE_BUFFER_EXCEEDED')))
     UNION ALL
-    SELECT id, account_id, 'FILL_BUY', amount_cents - fill_cents, -amount_cents FROM trade_order
+    SELECT id, account_id, 'FILL_BUY', reserved_cents - fill_cents, -reserved_cents FROM trade_order
     WHERE side = 'BUY' AND status = 'FILLED'
     UNION ALL
     SELECT id, account_id, 'FILL_SELL', fill_cents, 0 FROM trade_order WHERE side = 'SELL' AND status = 'FILLED'
