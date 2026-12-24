@@ -4,6 +4,7 @@ import com.option.domain.market.entity.Instrument
 import com.option.domain.market.vo.EtfNames
 import com.option.domain.market.vo.SymbolGroup
 import com.option.domain.model.calculator.ta.Grade
+import com.option.domain.model.vo.ExpiryType
 import com.option.domain.model.vo.HitRateMode
 import io.swagger.v3.oas.annotations.media.Schema
 import java.time.LocalDate
@@ -77,9 +78,11 @@ data class OptionsResponse(
     val high: Double?,
     @Schema(description = "주간 1σ 가격폭")
     val sigma: Double?,
-    @Schema(description = "strikes를 센 이번 주 만기. 주간 만기가 없으면 null")
+    @Schema(description = "고른 만기 종류. 이번 주 만기가 있으면 WEEKLY, 없고 월물이 있으면 MONTHLY, 둘 다 없으면 null. put, pain, call, strikes는 이 만기 하나에서 나오고 gex는 이 만기까지 누적한 값이다")
+    val expiryType: ExpiryType?,
+    @Schema(description = "고른 만기. 주간과 월물 만기가 모두 없으면 null")
     val strikesExpiry: LocalDate?,
-    @Schema(description = "행사가 내림차순. 현재가 ±2σ 안과 풋 벽, 콜 벽, 맥스페인 행사가")
+    @Schema(description = "행사가 내림차순. 현재가 ±2σ(σ가 없으면 주간 RV 폭) 안과 풋 벽, 콜 벽, 맥스페인 행사가")
     val strikes: List<StrikeResponse>,
 )
 
