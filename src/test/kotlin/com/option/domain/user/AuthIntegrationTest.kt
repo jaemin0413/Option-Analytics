@@ -50,27 +50,27 @@ class AuthIntegrationTest : IntegrationTest() {
             .data()
     }
 
-    private fun journals(token: String): ResultActionsDsl =
-        mockMvc.get("/api/journals") { header("Authorization", "Bearer $token") }
+    private fun orders(token: String): ResultActionsDsl =
+        mockMvc.get("/api/trading/orders") { header("Authorization", "Bearer $token") }
 
     @Test
     fun `토큰 없이는 막히고 로그인해서 받은 액세스 토큰으로는 쓸 수 있다`() {
-        mockMvc.get("/api/journals").andExpect { status { isUnauthorized() } }
+        mockMvc.get("/api/trading/orders").andExpect { status { isUnauthorized() } }
 
         val tokens = signUpAndLogin()
 
-        journals(tokens["accessToken"].asText()).andExpect { status { isOk() } }
+        orders(tokens["accessToken"].asText()).andExpect { status { isOk() } }
     }
 
     @Test
-    fun `공개 경로는 토큰이 없거나 만료돼도 열리고 판단 기록은 막힌다`() {
+    fun `공개 경로는 토큰이 없거나 만료돼도 열리고 모의투자는 막힌다`() {
         val expired = Jwts.builder().subject("1").claim("category", "access")
             .expiration(Date(System.currentTimeMillis() - 1000)).signWith(key).compact()
 
         mockMvc.get("/api/tickers?q=A").andExpect { status { is2xxSuccessful() } }
         mockMvc.get("/api/tickers?q=A") { header("Authorization", "Bearer $expired") }.andExpect { status { is2xxSuccessful() } }
         mockMvc.get("/api/tickers?q=A") { header("Authorization", "Bearer garbage") }.andExpect { status { is2xxSuccessful() } }
-        journals(expired).andExpect { status { isUnauthorized() } }
+        orders(expired).andExpect { status { isUnauthorized() } }
     }
 
     @Test
@@ -89,8 +89,8 @@ class AuthIntegrationTest : IntegrationTest() {
     fun `리프레시 토큰은 액세스 토큰 대신 못 쓴다`() {
         val tokens = signUpAndLogin()
 
-        journals(tokens["refreshToken"].asText()).andExpect { status { isUnauthorized() } }
-        journals("garbage").andExpect { status { isUnauthorized() } }
+        orders(tokens["refreshToken"].asText()).andExpect { status { isUnauthorized() } }
+        orders("garbage").andExpect { status { isUnauthorized() } }
     }
 
     @Test
@@ -99,7 +99,7 @@ class AuthIntegrationTest : IntegrationTest() {
 
         val renewed = postJson("/api/auth/reissue", mapOf("refreshToken" to old)).andExpect { status { isOk() } }.data()
 
-        journals(renewed["accessToken"].asText()).andExpect { status { isOk() } }
+        orders(renewed["accessToken"].asText()).andExpect { status { isOk() } }
         postJson("/api/auth/reissue", mapOf("refreshToken" to old)).andExpect { status { isUnauthorized() } }
     }
 
