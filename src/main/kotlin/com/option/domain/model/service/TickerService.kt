@@ -8,6 +8,7 @@ import com.option.domain.market.util.OccSymbol
 import com.option.domain.market.vo.EtfNames
 import com.option.domain.market.vo.Feeds
 import com.option.domain.market.vo.OptionType
+import com.option.domain.model.calculator.MaxPainCalculator
 import com.option.domain.model.calculator.ta.TaRules
 import com.option.domain.model.dto.response.BarResponse
 import com.option.domain.model.dto.response.CategoryResponse
@@ -32,6 +33,7 @@ import com.option.domain.model.repository.ScreenerQueryRepository
 import com.option.domain.model.repository.TaHistoryQueryRepository
 import com.option.domain.model.repository.TaScoreRepository
 import com.option.domain.model.repository.TickerDailyMetricRepository
+import com.option.domain.model.vo.ExpiryType
 import com.option.domain.model.vo.PublicationStatus
 import com.option.global.apiPayLoad.error.ModelErrorCode
 import com.option.global.apiPayLoad.exception.BusinessException
@@ -166,6 +168,8 @@ class TickerService(
         publicationRepository.findLatestVisible(clock.instant()) ?: throw BusinessException(ModelErrorCode.PUBLICATION_NOT_FOUND)
 
     // 그날 옵션 행이 하나도 없으면 null. 벽과 맥스페인은 그날 발표 값이고 IV는 퍼센트로 바꾼다
+    // 벽, 맥스페인, 행사가는 이번 주 만기, 없으면 월물 만기 하나에서만 가져온다. 빈 값을 다른 만기로 채우지 않는다
+    // GEX는 고른 만기까지 누적해 저장한 값이다
     private fun options(symbol: String, base: LocalDate, metric: TickerDailyMetric?, row: TaScore): OptionsResponse? {
         if (metric == null || !optionDailyRepository.existsByUnderlyingAndSessionDateAndFeed(symbol, base, Feeds.INDICATIVE)) return null
         val close = metric.baseClose
@@ -173,11 +177,27 @@ class TickerService(
         val iv30 = metric.iv30
         val iv60 = metric.iv60
         val skew30 = metric.skew30
+        val expiryType = when {
+            metric.maxpainExpiry != null -> ExpiryType.WEEKLY
+            metric.monthlyExpiry != null -> ExpiryType.MONTHLY
+            else -> null
+        }
+        val weekly = expiryType == ExpiryType.WEEKLY
+        val expiry = metric.maxpainExpiry ?: metric.monthlyExpiry
+        val contracts = if (expiry == null) emptyList() else contracts(symbol, base, expiry)
+        val put = if (weekly) metric.putWallStrike else metric.monthlyPutWallStrike
+        val call = if (weekly) metric.callWallStrike else metric.monthlyCallWallStrike
+        // 주간 맥스페인은 발표 때 걸렀고 월물은 거르지 않고 저장해 여기서 거른다
+        val pain = if (weekly) {
+            metric.maxpainStrike
+        } else {
+            metric.monthlyMaxpainStrike?.takeIf { contracts.count { it.second > 0 } >= MaxPainCalculator.MIN_CONTRACTS }
+        }
         return OptionsResponse(
-            put = metric.putWallStrike,
-            pain = metric.maxpainStrike,
-            call = metric.callWallStrike,
-            gex = metric.gexWeekly,
+            put = put,
+            pain = pain,
+            call = call,
+            gex = if (weekly) metric.gexWeekly else metric.gexMonthly,
             pcr = metric.pcrVolume,
             pcrRank = metric.pcrPercentile,
             oiPcr = metric.pcrOi,
@@ -188,43 +208,47 @@ class TickerService(
             low = if (close != null && sigma != null) close - sigma else null,
             high = if (close != null && sigma != null) close + sigma else null,
             sigma = sigma,
-            strikesExpiry = metric.maxpainExpiry,
-            strikes = strikes(symbol, base, metric),
+            expiryType = expiryType,
+            strikesExpiry = expiry,
+            strikes = strikes(metric, contracts, setOfNotNull(put, call, pain)),
         )
     }
 
-    // 행사가별 풋과 콜 미결제약정. 현재가 ±2σ 안의 행사가에 풋 벽, 콜 벽, 맥스페인 행사가를 늘 더한다
+    // 행사가별 풋과 콜 미결제약정. 현재가 ±2σ 안의 행사가에 풋 벽, 콜 벽, 맥스페인 행사가(pinned)를 늘 더한다
     // 행사가 내림차순으로 준다
-    // 벽과 맥스페인을 낸 이번 주 만기 하나만 센다
-    private fun strikes(symbol: String, base: LocalDate, metric: TickerDailyMetric): List<StrikeResponse> {
-        val expiry = metric.maxpainExpiry ?: return emptyList()
-        val rows = weeklyRows(symbol, base, expiry)
-        // 발표 계산처럼 오늘 미결제약정이 하나도 없으면 오늘 계약을 두고 가장 최근 세션의 같은 계약 값을 채운다
-        var fallback = emptyMap<String, Long?>()
-        if (rows.none { it.openInterest != null }) {
-            val session = optionDailyRepository.findLatestOiSessionBefore(symbol, Feeds.INDICATIVE, base)
-            if (session != null) fallback = weeklyRows(symbol, session, expiry).associate { it.contractSymbol to it.openInterest }
-        }
+    private fun strikes(metric: TickerDailyMetric, contracts: List<Pair<OptionDaily, Long>>, pinned: Set<Double>): List<StrikeResponse> {
         val close = metric.baseClose
-        val sigma = metric.weekWidth
-        val pinned = setOfNotNull(metric.putWallStrike, metric.callWallStrike, metric.maxpainStrike)
+        // 옵션 IV 폭이 없으면 범위를 자르는 데만 RV 폭을 쓴다
+        val width = metric.weekWidth ?: metric.weekRvWidth
         val result = mutableListOf<StrikeResponse>()
-        for ((strike, contracts) in rows.groupBy { it.strike }) {
-            val near = close != null && sigma != null && abs(strike - close) <= 2 * sigma
+        for ((strike, sameStrike) in contracts.groupBy { it.first.strike }) {
+            val near = close != null && width != null && abs(strike - close) <= 2 * width
             if (!near && strike !in pinned) continue
-            result += StrikeResponse(strike, openInterest(contracts, OptionType.PUT, fallback), openInterest(contracts, OptionType.CALL, fallback))
+            result += StrikeResponse(strike, openInterest(sameStrike, OptionType.PUT), openInterest(sameStrike, OptionType.CALL))
         }
         return result.sortedByDescending { it.strike }
     }
 
-    // 주간 만기 한 개의 표준 계약만
-    private fun weeklyRows(symbol: String, session: LocalDate, expiry: LocalDate): List<OptionDaily> =
+    // 만기 하나의 계약과 미결제약정
+    private fun contracts(symbol: String, base: LocalDate, expiry: LocalDate): List<Pair<OptionDaily, Long>> {
+        val rows = expiryRows(symbol, base, expiry)
+        // 발표 계산처럼 오늘 미결제약정이 하나도 없으면 오늘 계약을 두고 가장 최근 세션의 같은 계약 값을 채운다
+        var fallback = emptyMap<String, Long?>()
+        if (rows.none { it.openInterest != null }) {
+            val session = optionDailyRepository.findLatestOiSessionBefore(symbol, Feeds.INDICATIVE, base)
+            if (session != null) fallback = expiryRows(symbol, session, expiry).associate { it.contractSymbol to it.openInterest }
+        }
+        return rows.map { it to (it.openInterest ?: fallback[it.contractSymbol] ?: 0L) }
+    }
+
+    // 만기 한 개의 표준 계약만
+    private fun expiryRows(symbol: String, session: LocalDate, expiry: LocalDate): List<OptionDaily> =
         optionDailyRepository.findByUnderlyingAndSessionDateAndFeedAndExpirationDate(symbol, session, Feeds.INDICATIVE, expiry)
             .filter { OccSymbol.parse(it.contractSymbol)?.isStandardFor(symbol) == true }
 
     // 같은 행사가의 풋이나 콜 미결제약정 합
-    private fun openInterest(contracts: List<OptionDaily>, type: OptionType, fallback: Map<String, Long?>): Long =
-        contracts.filter { it.optionType == type }.sumOf { it.openInterest ?: fallback[it.contractSymbol] ?: 0L }
+    private fun openInterest(contracts: List<Pair<OptionDaily, Long>>, type: OptionType): Long =
+        contracts.filter { it.first.optionType == type }.sumOf { it.second }
 
     private companion object {
         // 1Y 버튼 분량

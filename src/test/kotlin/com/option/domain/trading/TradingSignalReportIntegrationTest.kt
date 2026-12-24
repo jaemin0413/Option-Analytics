@@ -1,5 +1,7 @@
 package com.option.domain.trading
 
+import java.math.BigDecimal
+import com.option.domain.trading.repository.FillJdbcRepository
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.option.domain.market.entity.MarketSession
@@ -250,9 +252,25 @@ class TradingSignalReportIntegrationTest : TradingTestSupport() {
         val failing = mock<TradingJdbcRepository> {
             on { findOrder(any(), any()) } doAnswer { throw CannotGetJdbcConnectionException("down") }
         }
-        val service = TradingService(failing, mock(), sessions, Clock.systemUTC(), emptyCache(), mock(), mock(), TradingProperties(), mock())
+        val service = TradingService(
+            failing, mock(), sessions, Clock.systemUTC(), emptyCache(), mock(), mock(), TradingProperties(), mock(), transactionManager,
+        )
 
         assertThatThrownBy { service.placeOrder(1, PlaceOrderRequest(UUID.randomUUID(), "ZZZ", OrderSide.BUY, 100, null)) }
+            .isInstanceOfSatisfying(BusinessException::class.java) { assertThat(it.errorCode.code).isEqualTo("T009") }
+    }
+
+    @Test
+    fun `새 주문의 접수 전 시세 조회가 커넥션을 못 얻으면 T009다`() {
+        val failing = mock<FillJdbcRepository> {
+            on { isHalted(any()) } doAnswer { throw CannotGetJdbcConnectionException("down") }
+        }
+        val cache = TradingSymbolCache(mock<UniverseService> { on { symbols() } doReturn listOf("AAA") }).also { it.refresh() }
+        val service = TradingService(
+            mock(), mock(), sessions, Clock.systemUTC(), cache, mock(), failing, TradingProperties(), mock(), transactionManager,
+        )
+
+        assertThatThrownBy { service.placeOrder(1, PlaceOrderRequest(UUID.randomUUID(), "AAA", OrderSide.BUY, null, BigDecimal.ONE)) }
             .isInstanceOfSatisfying(BusinessException::class.java) { assertThat(it.errorCode.code).isEqualTo("T009") }
     }
 

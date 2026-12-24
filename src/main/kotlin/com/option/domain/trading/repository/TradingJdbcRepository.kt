@@ -60,20 +60,20 @@ class TradingJdbcRepository(private val jdbc: JdbcTemplate) {
                 "WHERE account_id = ? AND cash_available >= ?",
             buys,
         ) {
-            setLong(1, it.amountCents!!)
-            setLong(2, it.amountCents)
+            setLong(1, it.reservedCents!!)
+            setLong(2, it.reservedCents)
             setLong(3, it.accountId)
-            setLong(4, it.amountCents)
+            setLong(4, it.reservedCents)
         }
         val sellCounts = jdbc.batch(
             "UPDATE trade_position SET reserved_quantity = reserved_quantity + ? " +
                 "WHERE account_id = ? AND symbol = ? AND (quantity - reserved_quantity) >= ?",
             sells,
         ) {
-            setBigDecimal(1, it.quantity)
+            setBigDecimal(1, it.reservedQuantity!!)
             setLong(2, it.accountId)
             setString(3, it.symbol)
-            setBigDecimal(4, it.quantity)
+            setBigDecimal(4, it.reservedQuantity)
         }
         check(buyCounts.size == buys.size && sellCounts.size == sells.size) { "batchUpdate 결과 수가 명령 수와 다릅니다" }
         val counts = buys.zip(buyCounts.toList()) + sells.zip(sellCounts.toList())
@@ -89,8 +89,8 @@ class TradingJdbcRepository(private val jdbc: JdbcTemplate) {
         ) {
             setLong(1, it.accountId)
             setLong(2, ids.getValue(it.accountId to it.clientOrderId))
-            setLong(3, -it.amountCents!!)
-            setLong(4, it.amountCents)
+            setLong(3, -it.reservedCents!!)
+            setLong(4, it.reservedCents)
         }
         jdbc.batchExactlyOne("UPDATE trade_order SET status = 'REJECTED', reject_reason = ?, closed_at = ? WHERE id = ?", rejected) {
             setString(1, rejectReason(it).name)
@@ -116,6 +116,9 @@ class TradingJdbcRepository(private val jdbc: JdbcTemplate) {
                 acceptedAt = it.acceptedAt,
                 eligibleFrom = it.eligibleFrom,
                 closedAt = if (isRejected) it.acceptedAt else null,
+                reservedCents = it.reservedCents,
+                reservedQuantity = it.reservedQuantity,
+                referencePrice = it.referencePrice,
             )
         }
 
@@ -137,16 +140,19 @@ class TradingJdbcRepository(private val jdbc: JdbcTemplate) {
     // 계좌가 있고 처음 보는 주문만 들어간다
     private fun insertNew(commands: List<OrderCommand>): Map<Pair<Long, UUID>, Long> {
         val rows = commands.joinToString {
-            "(?::bigint, ?::uuid, ?::varchar, ?::varchar, ?::varchar, ?::bigint, ?::numeric, ?::timestamptz, ?::timestamptz)"
+            "(?::bigint, ?::uuid, ?::varchar, ?::varchar, ?::varchar, ?::bigint, ?::numeric, ?::bigint, ?::numeric, ?::numeric, " +
+                "?::timestamptz, ?::timestamptz)"
         }
         // FOR KEY SHARE: 탈퇴와 겹치면 기다렸다가 FK 오류 대신 계좌 없음으로 끝난다
         val sql = """
-            WITH input (account_id, client_order_id, request_hash, symbol, side, amount_cents, quantity, accepted_at, eligible_from)
+            WITH input (account_id, client_order_id, request_hash, symbol, side, amount_cents, quantity,
+                        reserved_cents, reserved_quantity, reference_price, accepted_at, eligible_from)
                 AS (VALUES $rows)
             INSERT INTO trade_order
-                (account_id, client_order_id, request_hash, symbol, side, amount_cents, quantity, status, accepted_at, eligible_from)
-            SELECT i.account_id, i.client_order_id, i.request_hash, i.symbol, i.side, i.amount_cents, i.quantity, 'OPEN',
-                   i.accepted_at, i.eligible_from
+                (account_id, client_order_id, request_hash, symbol, side, amount_cents, quantity,
+                 reserved_cents, reserved_quantity, reference_price, status, accepted_at, eligible_from)
+            SELECT i.account_id, i.client_order_id, i.request_hash, i.symbol, i.side, i.amount_cents, i.quantity,
+                   i.reserved_cents, i.reserved_quantity, i.reference_price, 'OPEN', i.accepted_at, i.eligible_from
             FROM input i JOIN trading_account a ON a.account_id = i.account_id
             ORDER BY i.account_id, i.client_order_id
             FOR KEY SHARE OF a
@@ -163,6 +169,9 @@ class TradingJdbcRepository(private val jdbc: JdbcTemplate) {
                 ps.setString(++i, it.side.name)
                 ps.setLongOrNull(++i, it.amountCents)
                 ps.setBigDecimal(++i, it.quantity)
+                ps.setLongOrNull(++i, it.reservedCents)
+                ps.setBigDecimal(++i, it.reservedQuantity)
+                ps.setBigDecimal(++i, it.referencePrice)
                 ps.setInstant(++i, it.acceptedAt)
                 ps.setInstant(++i, it.eligibleFrom)
             }
@@ -250,7 +259,7 @@ class TradingJdbcRepository(private val jdbc: JdbcTemplate) {
         if (updated != 1) throw BusinessException(TradingErrorCode.ORDER_NOT_CANCELLABLE)
 
         if (order.side == OrderSide.BUY) {
-            val amount = order.amountCents!!
+            val amount = order.reservedCents!!
             updateOne(
                 "UPDATE trading_account SET cash_available = cash_available + ?, cash_reserved = cash_reserved - ? WHERE account_id = ?",
                 amount,
@@ -268,7 +277,7 @@ class TradingJdbcRepository(private val jdbc: JdbcTemplate) {
         } else {
             updateOne(
                 "UPDATE trade_position SET reserved_quantity = reserved_quantity - ? WHERE account_id = ? AND symbol = ?",
-                order.quantity!!,
+                order.reservedQuantity!!,
                 accountId,
                 order.symbol,
             )
@@ -310,6 +319,9 @@ class TradingJdbcRepository(private val jdbc: JdbcTemplate) {
             fillCents = rs.getObject("fill_cents") as Long?,
             publicationId = rs.getObject("publication_id") as Long?,
             signal = rs.getString("signal")?.let(SignalType::valueOf),
+            reservedCents = rs.getObject("reserved_cents") as Long?,
+            reservedQuantity = rs.getBigDecimal("reserved_quantity"),
+            referencePrice = rs.getBigDecimal("reference_price"),
         )
     }
 }

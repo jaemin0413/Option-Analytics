@@ -299,7 +299,7 @@ class PublishService(
         val monthlyRows = if (monthly != null) byExpiry[monthly].orEmpty() else emptyList()
         val concentration = MaxPainCalculator.compute(weeklyRows, spot)
         val monthlyConcentration = MaxPainCalculator.compute(monthlyRows, spot)
-        val maxPainOk = weeklyRows.count { (it.oi ?: 0L) > 0 } >= MIN_MAXPAIN_CONTRACTS
+        val maxPainOk = weeklyRows.count { (it.oi ?: 0L) > 0 } >= MaxPainCalculator.MIN_CONTRACTS
 
         val gexWeekly = if (weekly != null) GexCalculator.compute(rows, spot, base, weekly) else null
         val gexMonthly = if (monthly != null) GexCalculator.compute(rows, spot, base, monthly) else null
@@ -532,7 +532,6 @@ class PublishService(
         val PUBLISH_TIME: LocalTime = LocalTime.of(21, 0)
 
         private const val RV_ROWS = 21
-        private const val MIN_MAXPAIN_CONTRACTS = 20
         private const val BP = 100.0
 
         // close_adj/close_raw가 이만큼 넘게 바뀐 날을 분할일로 본다

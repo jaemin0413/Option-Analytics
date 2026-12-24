@@ -39,7 +39,6 @@ class SecurityConfig(
                     .dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()
                     .requestMatchers(*JwtAuthenticationFilter.PUBLIC_PATHS).permitAll()
                     .requestMatchers("/actuator/**", "/swagger-ui/**", "/swagger-ui.html", "/v3/api-docs/**").permitAll()
-                    .requestMatchers(HttpMethod.GET, "/api/journals/**").authenticated()
                     .requestMatchers("/api/trading/**").authenticated()
                     .requestMatchers(HttpMethod.GET, "/api/**").permitAll()
                     .anyRequest().authenticated()

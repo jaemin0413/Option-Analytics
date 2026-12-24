@@ -32,9 +32,12 @@ import org.slf4j.LoggerFactory
 import org.springframework.dao.DataAccessResourceFailureException
 import org.springframework.data.domain.Limit
 import org.springframework.stereotype.Service
+import org.springframework.transaction.CannotCreateTransactionException
+import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
+import org.springframework.transaction.support.TransactionTemplate
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.time.Clock
@@ -55,8 +58,10 @@ class TradingService(
     private val fills: FillJdbcRepository,
     private val properties: TradingProperties,
     private val minuteBars: MinuteBarJdbcRepository,
+    transactionManager: PlatformTransactionManager,
 ) {
     private val logger = LoggerFactory.getLogger(javaClass)
+    private val quoteTransaction = TransactionTemplate(transactionManager).apply { isReadOnly = true }
 
     @Transactional
     fun createAccount(accountId: Long, request: CreateAccountRequest): AccountResponse {
@@ -112,30 +117,20 @@ class TradingService(
     // 접수를 기다리는 동안 DB 커넥션을 잡지 않는다. 트랜잭션은 intake가 연다
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     fun placeOrder(accountId: Long, request: PlaceOrderRequest): CompletableFuture<OrderAcceptOutcome> {
-        val valid = when (request.side) {
-            OrderSide.BUY -> request.amountCents != null && request.quantity == null
-            OrderSide.SELL -> request.quantity != null && request.amountCents == null
-        }
-        if (!valid) throw BusinessException(TradingErrorCode.INVALID_ORDER)
+        if ((request.amountCents == null) == (request.quantity == null)) throw BusinessException(TradingErrorCode.INVALID_ORDER)
 
         val symbol = request.symbol.uppercase()
         val requestHash = RequestHasher.hash(accountId, symbol, request.side, request.amountCents, request.quantity)
         // 매도는 막지 않는다. 유니버스에서 빠진 보유 종목도 팔 수 있어야 하고, 보유 수량은 접수가 확인한다
         if (request.side == OrderSide.BUY && !symbolCache.isAllowed(symbol)) {
-            // 유니버스에서 빠지기 전에 접수한 주문의 재시도는 원래 결과를 돌려준다
-            val found = try {
-                repository.findOrder(accountId, request.clientOrderId)
-            } catch (e: DataAccessResourceFailureException) {
-                logger.warn("주문 조회 실패", e)
-                throw BusinessException(TradingErrorCode.INTAKE_TIMEOUT)
-            }
-            val existing = found ?: throw BusinessException(TradingErrorCode.UNKNOWN_SYMBOL)
-            val outcome = if (existing.requestHash == requestHash) {
-                OrderAcceptOutcome(OrderAcceptOutcome.Result.DUPLICATE, existing)
-            } else {
-                OrderAcceptOutcome(OrderAcceptOutcome.Result.CONFLICT)
-            }
-            return CompletableFuture.completedFuture(outcome)
+            return replayOrThrow(accountId, request.clientOrderId, requestHash, BusinessException(TradingErrorCode.UNKNOWN_SYMBOL))
+        }
+        val reservation = try {
+            reserve(symbol, request)
+        } catch (e: BusinessException) {
+            // DB 장애면 다시 조회해도 커넥션 대기만 두 배가 된다
+            if (e.errorCode == TradingErrorCode.INTAKE_TIMEOUT) throw e
+            return replayOrThrow(accountId, request.clientOrderId, requestHash, e)
         }
 
         val acceptedAt = clock.instant().truncatedTo(ChronoUnit.MICROS)
@@ -148,10 +143,79 @@ class TradingService(
                 side = request.side,
                 amountCents = request.amountCents,
                 quantity = request.quantity?.setScale(6),
+                reservedCents = reservation.cents,
+                reservedQuantity = reservation.quantity,
+                referencePrice = reservation.referencePrice,
                 acceptedAt = acceptedAt,
                 eligibleFrom = eligibleFrom(acceptedAt),
             ),
         )
+    }
+
+    // 거절하기 전에 이미 접수한 주문인지 본다. 그 뒤 종목이 빠지거나 시세가 바뀌어도 재시도는 원래 결과를 돌려준다
+    private fun replayOrThrow(
+        accountId: Long,
+        clientOrderId: UUID,
+        requestHash: String,
+        rejection: BusinessException,
+    ): CompletableFuture<OrderAcceptOutcome> {
+        val existing = readForIntake { repository.findOrder(accountId, clientOrderId) } ?: throw rejection
+        val outcome = if (existing.requestHash == requestHash) {
+            OrderAcceptOutcome(OrderAcceptOutcome.Result.DUPLICATE, existing)
+        } else {
+            OrderAcceptOutcome(OrderAcceptOutcome.Result.CONFLICT)
+        }
+        return CompletableFuture.completedFuture(outcome)
+    }
+
+    private fun <T> readForIntake(read: () -> T): T = try {
+        read()
+    } catch (e: DataAccessResourceFailureException) {
+        throw intakeTimeout(e)
+    } catch (e: CannotCreateTransactionException) {
+        throw intakeTimeout(e)
+    }
+
+    private fun intakeTimeout(cause: Exception): BusinessException {
+        logger.warn("접수 전 조회 실패", cause)
+        return BusinessException(TradingErrorCode.INTAKE_TIMEOUT)
+    }
+
+    private class Reservation(val cents: Long? = null, val quantity: BigDecimal? = null, val referencePrice: BigDecimal? = null)
+
+    // 금액 매수와 수량 매도는 요청값이 곧 예약이다. 나머지는 최신가에 여유를 두고 예약한다
+    private fun reserve(symbol: String, request: PlaceOrderRequest): Reservation {
+        val amount = request.amountCents
+        val quantity = request.quantity?.setScale(6)
+        return when {
+            request.side == OrderSide.BUY && amount != null -> Reservation(cents = amount)
+            request.side == OrderSide.SELL && quantity != null -> Reservation(quantity = quantity)
+            else -> {
+                val price = referencePrice(symbol)
+                val buffer = BigDecimal.valueOf(properties.order.bufferRatio)
+                if (quantity != null) {
+                    val cents = quantity.multiply(price).multiply(BigDecimal.ONE + buffer)
+                        .movePointRight(2).setScale(0, RoundingMode.CEILING)
+                    if (cents < MIN_ORDER_CENTS || cents > MAX_CENTS) throw BusinessException(TradingErrorCode.INVALID_ORDER)
+                    Reservation(cents = cents.longValueExact(), referencePrice = price)
+                } else {
+                    val reserved = BigDecimal.valueOf(amount!!, 2)
+                        .divide(price.multiply(BigDecimal.ONE - buffer), 6, RoundingMode.CEILING)
+                    if (reserved > MAX_QUANTITY) throw BusinessException(TradingErrorCode.INVALID_ORDER)
+                    Reservation(quantity = reserved, referencePrice = price)
+                }
+            }
+        }
+    }
+
+    // 짧은 트랜잭션으로 읽어 접수를 기다리기 전에 커넥션을 돌려준다
+    private fun referencePrice(symbol: String): BigDecimal = readForIntake {
+        quoteTransaction.execute {
+            if (fills.isHalted(symbol)) throw BusinessException(TradingErrorCode.SYMBOL_HALTED)
+            // reference_price에 저장하는 값으로 예약을 계산한다
+            reports.findLatestPrices(listOf(symbol))[symbol]?.price?.setScale(6, RoundingMode.HALF_UP)
+                ?.takeIf { it.signum() > 0 } ?: throw BusinessException(TradingErrorCode.PRICE_UNAVAILABLE)
+        }!!
     }
 
     fun getOrder(accountId: Long, clientOrderId: UUID): OrderResponse =
@@ -262,5 +326,13 @@ class TradingService(
     private fun cancelDeadline(eligibleFrom: Instant): Instant {
         val session = marketSessions.findFirstByCloseAtAfterOrderByOpenAt(eligibleFrom) ?: return eligibleFrom
         return maxOf(eligibleFrom, session.openAt)
+    }
+
+    private companion object {
+        val MIN_ORDER_CENTS: BigDecimal = BigDecimal.valueOf(100)
+        val MAX_CENTS: BigDecimal = BigDecimal.valueOf(Long.MAX_VALUE)
+
+        // NUMERIC(18,6)의 상한
+        val MAX_QUANTITY = BigDecimal("999999999999.999999")
     }
 }

@@ -10,7 +10,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import com.option.domain.collection.vo.FailureCategory
 import com.option.domain.collection.vo.RunStatus
-import com.option.domain.journal.service.JournalService
 import com.option.domain.market.service.TradingCalendarService
 import com.option.domain.model.service.HitRateService
 import com.option.domain.model.vo.HitRateMode
@@ -65,7 +64,7 @@ class PipelineServiceTest {
         val runner = mock<JobRunner>()
         whenever(runner.start(snapshot, requested)).thenReturn(RunContext(snapshot, requested, now))
         val executor = mock<TaskExecutor>()
-        val pipeline = PipelineService(runner, mock(), mock(), mock(), calendar, mock(), executor, Clock.fixed(now, ZoneOffset.UTC))
+        val pipeline = PipelineService(runner, mock(), mock(), calendar, mock(), executor, Clock.fixed(now, ZoneOffset.UTC))
 
         if (allowed) {
             pipeline.runManual(snapshot, requested)
@@ -100,7 +99,7 @@ class PipelineServiceTest {
         whenever(calendar.calendar()).thenReturn(SessionCalendar(listOf(today, next)))
         whenever(calendar.openAt(next)).thenThrow(IllegalStateException("calendar offline"))
             .thenReturn(Instant.parse("2026-11-03T14:30:00Z"))
-        val pipeline = PipelineService(runner, mock(), mock(), mock(), calendar, mock(), mock(), clock)
+        val pipeline = PipelineService(runner, mock(), mock(), calendar, mock(), mock(), clock)
 
         val failed = pipeline.runNow(snapshot, today)
 
@@ -122,7 +121,7 @@ class PipelineServiceTest {
         val next = today.plusDays(1)
         whenever(calendar.calendar()).thenReturn(SessionCalendar(listOf(today, next)))
         whenever(calendar.openAt(next)).thenReturn(Instant.parse("2026-11-03T14:30:00Z"))
-        val pipeline = PipelineService(runner, mock(), mock(), mock(), calendar, mock(), executor, clock)
+        val pipeline = PipelineService(runner, mock(), mock(), calendar, mock(), executor, clock)
         val started = CountDownLatch(2)
         val release = CountDownLatch(1)
         try {
@@ -154,7 +153,7 @@ class PipelineServiceTest {
         whenever(calendar.calendar()).thenReturn(SessionCalendar(listOf(today, next)))
         val pending = mutableListOf<Runnable>()
         val executor = TaskExecutor { pending += it }
-        val pipeline = PipelineService(runner, mock(), mock(), mock(), calendar, mock(), executor, clock)
+        val pipeline = PipelineService(runner, mock(), mock(), calendar, mock(), executor, clock)
 
         val context = pipeline.runManual(snapshot, today)
         val deadline = Instant.parse("2026-11-03T14:30:00Z")
@@ -172,7 +171,7 @@ class PipelineServiceTest {
         whenever(runner.start(snapshot, today)).thenAnswer { RunContext(snapshot, today, afterClose) }
         val executor = mock<TaskExecutor>()
         doThrow(StackOverflowError()).doNothing().whenever(executor).execute(any())
-        val pipeline = PipelineService(runner, mock(), mock(), mock(), calendar(), mock(), executor, Clock.fixed(afterClose, ZoneOffset.UTC))
+        val pipeline = PipelineService(runner, mock(), mock(), calendar(), mock(), executor, Clock.fixed(afterClose, ZoneOffset.UTC))
 
         assertThrows<StackOverflowError> { pipeline.runManual(snapshot, today) }
 
@@ -201,7 +200,7 @@ class PipelineServiceTest {
                 JobResult(UUID.randomUUID(), RunStatus.FAILED, FailureCategory.of(e))
             }
         }
-        val pipeline = PipelineService(runner, mock(), mock(), mock(), calendar(), mock(), mock(), Clock.fixed(before, ZoneOffset.UTC))
+        val pipeline = PipelineService(runner, mock(), mock(), calendar(), mock(), mock(), Clock.fixed(before, ZoneOffset.UTC))
 
         val result = pipeline.runNow(snapshot, today)
 
@@ -246,7 +245,7 @@ class PipelineServiceTest {
                 JobResult(UUID.randomUUID(), RunStatus.FAILED, FailureCategory.of(e))
             }
         }
-        val pipeline = PipelineService(runner, mock(), mock(), mock(), calendar, mock(), mock(), clock)
+        val pipeline = PipelineService(runner, mock(), mock(), calendar, mock(), mock(), clock)
 
         val result = pipeline.runNow(snapshot, today)
 
@@ -267,7 +266,7 @@ class PipelineServiceTest {
             inside.decrementAndGet()
             null
         }
-        val pipeline = PipelineService(mock(), publishService, mock(), mock(), calendar(), mock(), mock(), Clock.fixed(afterClose, ZoneOffset.UTC))
+        val pipeline = PipelineService(mock(), publishService, mock(), calendar(), mock(), mock(), Clock.fixed(afterClose, ZoneOffset.UTC))
         val pool = Executors.newFixedThreadPool(2)
 
         try {
@@ -280,13 +279,11 @@ class PipelineServiceTest {
     }
 
     @Test
-    fun `판단 기록 붙이기가 실패해도 발표하면 LIVE 과거 성적은 비운다`() {
-        val journalService = mock<JournalService>()
+    fun `발표하면 LIVE 과거 성적만 비운다`() {
         val hitRateService = mock<HitRateService>()
-        whenever(journalService.attachPublication(today)).thenThrow(IllegalStateException("boom"))
-        val pipeline = PipelineService(mock(), mock(), journalService, hitRateService, calendar(), mock(), mock(), Clock.fixed(afterClose, ZoneOffset.UTC))
+        val pipeline = PipelineService(mock(), mock(), hitRateService, calendar(), mock(), mock(), Clock.fixed(afterClose, ZoneOffset.UTC))
 
-        assertThrows<IllegalStateException> { pipeline.publish(today) }
+        pipeline.publish(today)
 
         verify(hitRateService).clearCache(HitRateMode.LIVE)
         verifyNoMoreInteractions(hitRateService)

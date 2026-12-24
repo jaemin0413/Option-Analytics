@@ -9,6 +9,7 @@ import com.option.domain.trading.repository.PositionKey
 import com.option.domain.trading.repository.SymbolHalt
 import com.option.domain.trading.vo.LedgerEventType
 import com.option.domain.trading.vo.OrderSide
+import com.option.domain.trading.vo.RejectReason
 import com.option.domain.trading.vo.SignalType
 import com.option.global.properties.TradingProperties
 import io.micrometer.core.instrument.MeterRegistry
@@ -138,26 +139,27 @@ class FillEngine(
     }
 
     private fun settleBuy(order: FillableOrder, plan: SettlementPlan) {
-        val quantity = calcBuyQuantity(order.amountCents!!, order.openPrice)
-        val cents = calcBuyCents(quantity, order.openPrice)
-        if (cents == 0L) {
-            plan.rejectZeroFill(order)
-        } else {
-            plan.fillBuy(order, quantity, cents, toSignal(order.side, order.grade))
+        val quantity = order.quantity ?: quantityFor(order.amountCents!!, order.openPrice)
+        val cents = quantity.multiply(order.openPrice).movePointRight(2).setScale(0, RoundingMode.HALF_UP)
+        when {
+            // 금액 매수는 수량을 내림하므로 여기에 걸리지 않는다. 큰 값이 Long을 넘기 전에 비교한다
+            cents > BigDecimal.valueOf(order.reservedCents!!) -> plan.reject(order, RejectReason.PRICE_BUFFER_EXCEEDED)
+            cents.signum() == 0 -> plan.reject(order, RejectReason.ZERO_FILL)
+            else -> plan.fillBuy(order, quantity, cents.longValueExact(), toSignal(order.side, order.grade))
         }
     }
 
     private fun settleSell(order: FillableOrder, plan: SettlementPlan) {
-        val quantity = order.quantity!!
+        val quantity = order.quantity ?: quantityFor(order.amountCents!!, order.openPrice)
+        if (quantity > order.reservedQuantity!!) return plan.reject(order, RejectReason.PRICE_BUFFER_EXCEEDED)
         val cents = calcSellCents(quantity, order.openPrice)
+        // 수량 매도는 0센트여도 체결한다
+        if (order.amountCents != null && cents == 0L) return plan.reject(order, RejectReason.ZERO_FILL)
         plan.fillSell(order, quantity, cents, toSignal(order.side, order.grade))
     }
 
-    private fun calcBuyQuantity(amountCents: Long, price: BigDecimal): BigDecimal =
+    private fun quantityFor(amountCents: Long, price: BigDecimal): BigDecimal =
         BigDecimal.valueOf(amountCents, 2).divide(price, 6, RoundingMode.DOWN)
-
-    private fun calcBuyCents(quantity: BigDecimal, price: BigDecimal): Long =
-        quantity.multiply(price).movePointRight(2).setScale(0, RoundingMode.HALF_UP).longValueExact()
 
     private fun calcSellCents(quantity: BigDecimal, price: BigDecimal): Long =
         quantity.multiply(price).movePointRight(2).setScale(0, RoundingMode.DOWN).longValueExact()
@@ -189,11 +191,12 @@ class FillEngine(
     private fun expireAccount(accountId: Long, cutoff: Instant): EngineResult {
         val expired = repository.expire(accountId, cutoff, now())
         val sells = TreeMap<PositionKey, BigDecimal>()
-        expired.filter { it.side == OrderSide.SELL }.forEach { sells.merge(PositionKey(it.accountId, it.symbol), it.quantity!!, BigDecimal::add) }
+        expired.filter { it.side == OrderSide.SELL }
+            .forEach { sells.merge(PositionKey(it.accountId, it.symbol), it.reservedQuantity!!, BigDecimal::add) }
         repository.releasePositions(sells)
         repository.applyCash(
             expired.filter { it.side == OrderSide.BUY }
-                .map { LedgerEntry(it.accountId, it.id, LedgerEventType.EXPIRE_RELEASE, it.amountCents!!, -it.amountCents) },
+                .map { LedgerEntry(it.accountId, it.id, LedgerEventType.EXPIRE_RELEASE, it.reservedCents!!, -it.reservedCents) },
         )
         return EngineResult(expired = expired.size)
     }

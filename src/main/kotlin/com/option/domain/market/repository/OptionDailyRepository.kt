@@ -10,7 +10,7 @@ interface OptionDailyRepository : JpaRepository<OptionDaily, Long> {
 
     fun existsByUnderlyingAndSessionDateAndFeed(underlying: String, sessionDate: LocalDate, feed: String): Boolean
 
-    // 종목 상세의 행사가별 미결제약정은 주간 만기 하나만 읽는다
+    // 종목 상세의 행사가별 미결제약정은 고른 만기(주간, 없으면 월물) 하나만 읽는다
     fun findByUnderlyingAndSessionDateAndFeedAndExpirationDate(
         underlying: String,
         sessionDate: LocalDate,
