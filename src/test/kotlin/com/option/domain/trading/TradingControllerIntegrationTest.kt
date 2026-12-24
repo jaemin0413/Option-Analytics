@@ -143,7 +143,7 @@ class TradingControllerIntegrationTest : TradingTestSupport() {
     @Test
     fun `마감이 지난 주문의 취소는 409다`() {
         account(7)
-        val order = buy(7, 100, at = Instant.now().minusSeconds(600))
+        val order = buy(7, 100, at = Instant.now().minusSeconds(1800))
         accept(order)
 
         val response = send(7, delete("/api/trading/orders/${order.clientOrderId}"))
@@ -301,7 +301,7 @@ class TradingControllerIntegrationTest : TradingTestSupport() {
     fun `취소는 장중에는 체결 가능 시각 전까지 장외에는 다음 개장 전까지다`() {
         account(1)
         val now = Instant.now()
-        fun past() = buy(1, 100, at = now.minusSeconds(600))
+        fun past() = buy(1, 100, at = now.minusSeconds(1800))
         fun pending() = buy(1, 100, at = now.plusSeconds(30))
 
         // 거래일 자료가 없으면 체결 가능 시각까지
@@ -361,7 +361,7 @@ class TradingControllerIntegrationTest : TradingTestSupport() {
         account(1)
         tradingDay(21)
         tradingDay(22)
-        val inSession = order("21T15:49:30", "21T15:50:00")
+        val inSession = order("21T15:49:30", "21T15:34:00")
 
         assertDeadlinePassed(inSession, "21T15:55:00")
         assertDeadlinePassed(inSession, "21T16:05:00")
@@ -373,11 +373,11 @@ class TradingControllerIntegrationTest : TradingTestSupport() {
         account(1)
         tradingDay(18)
         tradingDay(21)
-        fun friday() = order("18T16:05:00", "18T16:06:00")
+        fun friday() = order("18T16:20:00", "18T16:05:00")
 
         assertThat(cancelAt(friday(), et("19T12:00:00")).status.name).isEqualTo("CANCELLED")
-        assertThat(cancelAt(friday(), et("21T09:29:59")).status.name).isEqualTo("CANCELLED")
-        assertDeadlinePassed(friday(), "21T09:30:00")
+        assertThat(cancelAt(friday(), et("21T09:45:59")).status.name).isEqualTo("CANCELLED")
+        assertDeadlinePassed(friday(), "21T09:46:00")
         assertReconciled()
     }
 
@@ -386,10 +386,10 @@ class TradingControllerIntegrationTest : TradingTestSupport() {
         account(1)
         tradingDay(21)
         tradingDay(22)
-        fun atClose() = order("21T15:59:30", "21T16:00:00")
+        fun atClose() = order("21T16:15:30", "21T16:00:00")
 
-        assertThat(cancelAt(atClose(), et("22T09:29:59")).status.name).isEqualTo("CANCELLED")
-        assertDeadlinePassed(atClose(), "22T09:30:00")
+        assertThat(cancelAt(atClose(), et("22T09:45:59")).status.name).isEqualTo("CANCELLED")
+        assertDeadlinePassed(atClose(), "22T09:46:00")
         assertReconciled()
     }
 
@@ -430,7 +430,7 @@ class TradingControllerIntegrationTest : TradingTestSupport() {
         val opens = listOf(20L, 17, 14, 11, 10, 7, 4).map(::daysAgo)
         (opens + daysAgo(-1)).forEach { session(it, it.plusSeconds(3600)) }
         val times = opens.map { it.plusSeconds(60) }
-        minuteBars.insertAll(times.reversed().map(::minuteBar))
+        minuteBars.upsertAll(times.reversed().map(::minuteBar))
 
         val two = barsOf("?days=2", "aaa")
         assertThat(two["symbol"].asText()).isEqualTo("AAA")
@@ -456,7 +456,7 @@ class TradingControllerIntegrationTest : TradingTestSupport() {
     fun `거래일 자료가 없으면 분봉은 달력 기준 최근 일수만큼 준다`() {
         val now = Instant.now().truncatedTo(ChronoUnit.SECONDS)
         val recent = now.minus(12, ChronoUnit.HOURS)
-        minuteBars.insertAll(listOf(minuteBar(now.minus(36, ChronoUnit.HOURS)), minuteBar(recent)))
+        minuteBars.upsertAll(listOf(minuteBar(now.minus(36, ChronoUnit.HOURS)), minuteBar(recent)))
 
         assertThat(barsOf("?days=1").times()).containsExactly(recent)
     }
@@ -471,7 +471,7 @@ class TradingControllerIntegrationTest : TradingTestSupport() {
         sessions.save(MarketSession(today.minusDays(1), previousOpen, previousOpen.plusSeconds(3600)))
         sessions.save(MarketSession(today, open, open.plusSeconds(3600)))
         val previousBar = previousOpen.plusSeconds(60)
-        minuteBars.insertAll(listOf(minuteBar(previousBar)))
+        minuteBars.upsertAll(listOf(minuteBar(previousBar)))
 
         assertThat(barsOf("?days=1").times()).containsExactly(previousBar)
     }

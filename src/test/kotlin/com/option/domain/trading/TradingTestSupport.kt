@@ -54,15 +54,15 @@ abstract class TradingTestSupport : IntegrationTest() {
     fun account(vararg accountIds: Long, cash: Long = 100_000) =
         accountIds.forEach { id -> inTx { repository.createAccount(id, cash) } }
 
-    fun bar(symbol: String, at: Instant, open: String) {
+    fun bar(symbol: String, at: Instant, open: String, high: String = open, low: String = open) {
         jdbc.update(
             "INSERT INTO minute_bar (symbol, bar_at, open_price, high_price, low_price, close_price) " +
                 "VALUES (?, ?::timestamptz, ?, ?, ?, ?)",
             symbol,
             at.toString(),
             BigDecimal(open),
-            BigDecimal(open),
-            BigDecimal(open),
+            BigDecimal(high),
+            BigDecimal(low),
             BigDecimal(open),
         )
     }

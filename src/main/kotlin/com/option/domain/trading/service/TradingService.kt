@@ -1,5 +1,6 @@
 package com.option.domain.trading.service
 
+import com.option.domain.market.entity.MarketSession
 import com.option.domain.market.repository.MarketSessionRepository
 import com.option.domain.market.repository.MinuteBarJdbcRepository
 import com.option.domain.model.calculator.ta.Grade
@@ -17,12 +18,15 @@ import com.option.domain.trading.dto.RequestHasher
 import com.option.domain.trading.dto.SignalGroupReport
 import com.option.domain.trading.dto.SignalReportResponse
 import com.option.domain.trading.dto.SignalReportSummary
+import com.option.domain.trading.engine.isSplitSuspected
 import com.option.domain.trading.intake.OrderIntake
 import com.option.domain.trading.repository.FillJdbcRepository
+import com.option.domain.trading.repository.LatestBar
 import com.option.domain.trading.repository.ReportLot
 import com.option.domain.trading.repository.TradingJdbcRepository
 import com.option.domain.trading.repository.TradingReportJdbcRepository
 import com.option.domain.trading.vo.OrderSide
+import com.option.domain.trading.vo.OrderType
 import com.option.domain.trading.vo.SignalType
 import com.option.global.properties.TradingProperties
 import com.option.global.apiPayLoad.error.AuthErrorCode
@@ -30,10 +34,12 @@ import com.option.global.apiPayLoad.error.TradingErrorCode
 import com.option.global.apiPayLoad.exception.BusinessException
 import org.slf4j.LoggerFactory
 import org.springframework.dao.DataAccessResourceFailureException
+import org.springframework.dao.QueryTimeoutException
 import org.springframework.data.domain.Limit
 import org.springframework.stereotype.Service
 import org.springframework.transaction.CannotCreateTransactionException
 import org.springframework.transaction.PlatformTransactionManager
+import org.springframework.transaction.TransactionTimedOutException
 import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
@@ -61,7 +67,10 @@ class TradingService(
     transactionManager: PlatformTransactionManager,
 ) {
     private val logger = LoggerFactory.getLogger(javaClass)
-    private val quoteTransaction = TransactionTemplate(transactionManager).apply { isReadOnly = true }
+    private val quoteTransaction = TransactionTemplate(transactionManager).apply {
+        isReadOnly = true
+        timeout = properties.intake.txTimeoutSeconds
+    }
 
     @Transactional
     fun createAccount(accountId: Long, request: CreateAccountRequest): AccountResponse {
@@ -117,23 +126,34 @@ class TradingService(
     // 접수를 기다리는 동안 DB 커넥션을 잡지 않는다. 트랜잭션은 intake가 연다
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     fun placeOrder(accountId: Long, request: PlaceOrderRequest): CompletableFuture<OrderAcceptOutcome> {
-        if ((request.amountCents == null) == (request.quantity == null)) throw BusinessException(TradingErrorCode.INVALID_ORDER)
+        val orderType = request.orderType ?: OrderType.MARKET
+        if ((request.amountCents == null) == (request.quantity == null) ||
+            (orderType == OrderType.LIMIT) != (request.limitPrice != null)
+        ) {
+            throw BusinessException(TradingErrorCode.INVALID_ORDER)
+        }
 
         val symbol = request.symbol.uppercase()
-        val requestHash = RequestHasher.hash(accountId, symbol, request.side, request.amountCents, request.quantity)
+        val requestHash = RequestHasher.hash(accountId, symbol, request.side, request.amountCents, request.quantity, request.limitPrice)
         // 매도는 막지 않는다. 유니버스에서 빠진 보유 종목도 팔 수 있어야 하고, 보유 수량은 접수가 확인한다
         if (request.side == OrderSide.BUY && !symbolCache.isAllowed(symbol)) {
             return replayOrThrow(accountId, request.clientOrderId, requestHash, BusinessException(TradingErrorCode.UNKNOWN_SYMBOL))
         }
+        val acceptedAt = clock.instant().truncatedTo(ChronoUnit.MICROS)
+        val (session, immediate) = readForIntake {
+            quoteTransaction.execute {
+                val session = marketSessions.findFirstByCloseAtAfterOrderByOpenAt(acceptedAt)
+                session to if (orderType == OrderType.MARKET) immediateBar(symbol, session, acceptedAt) else null
+            }!!
+        }
         val reservation = try {
-            reserve(symbol, request)
+            reserve(symbol, request, immediate?.price)
         } catch (e: BusinessException) {
             // DB 장애면 다시 조회해도 커넥션 대기만 두 배가 된다
             if (e.errorCode == TradingErrorCode.INTAKE_TIMEOUT) throw e
             return replayOrThrow(accountId, request.clientOrderId, requestHash, e)
         }
 
-        val acceptedAt = clock.instant().truncatedTo(ChronoUnit.MICROS)
         return orderIntake.submit(
             OrderCommand(
                 accountId = accountId,
@@ -147,7 +167,10 @@ class TradingService(
                 reservedQuantity = reservation.quantity,
                 referencePrice = reservation.referencePrice,
                 acceptedAt = acceptedAt,
-                eligibleFrom = eligibleFrom(acceptedAt),
+                eligibleFrom = immediate?.barAt ?: eligibleFrom(session, acceptedAt),
+                orderType = orderType,
+                limitPrice = request.limitPrice?.setScale(6),
+                immediate = immediate,
             ),
         )
     }
@@ -159,7 +182,7 @@ class TradingService(
         requestHash: String,
         rejection: BusinessException,
     ): CompletableFuture<OrderAcceptOutcome> {
-        val existing = readForIntake { repository.findOrder(accountId, clientOrderId) } ?: throw rejection
+        val existing = readForIntake { quoteTransaction.execute { repository.findOrder(accountId, clientOrderId) } } ?: throw rejection
         val outcome = if (existing.requestHash == requestHash) {
             OrderAcceptOutcome(OrderAcceptOutcome.Result.DUPLICATE, existing)
         } else {
@@ -172,6 +195,10 @@ class TradingService(
         read()
     } catch (e: DataAccessResourceFailureException) {
         throw intakeTimeout(e)
+    } catch (e: QueryTimeoutException) {
+        throw intakeTimeout(e)
+    } catch (e: TransactionTimedOutException) {
+        throw intakeTimeout(e)
     } catch (e: CannotCreateTransactionException) {
         throw intakeTimeout(e)
     }
@@ -183,26 +210,27 @@ class TradingService(
 
     private class Reservation(val cents: Long? = null, val quantity: BigDecimal? = null, val referencePrice: BigDecimal? = null)
 
-    // 금액 매수와 수량 매도는 요청값이 곧 예약이다. 나머지는 최신가에 여유를 두고 예약한다
-    private fun reserve(symbol: String, request: PlaceOrderRequest): Reservation {
+    private fun reserve(symbol: String, request: PlaceOrderRequest, fillPrice: BigDecimal?): Reservation {
         val amount = request.amountCents
         val quantity = request.quantity?.setScale(6)
         return when {
             request.side == OrderSide.BUY && amount != null -> Reservation(cents = amount)
             request.side == OrderSide.SELL && quantity != null -> Reservation(quantity = quantity)
             else -> {
-                val price = referencePrice(symbol)
-                val buffer = BigDecimal.valueOf(properties.order.bufferRatio)
+                val limit = request.limitPrice?.setScale(6)
+                val price = limit ?: fillPrice ?: referencePrice(symbol)
+                val buffer = if (limit != null || fillPrice != null) BigDecimal.ZERO else BigDecimal.valueOf(properties.order.bufferRatio)
+                val reference = price.takeIf { limit == null }
                 if (quantity != null) {
                     val cents = quantity.multiply(price).multiply(BigDecimal.ONE + buffer)
                         .movePointRight(2).setScale(0, RoundingMode.CEILING)
                     if (cents < MIN_ORDER_CENTS || cents > MAX_CENTS) throw BusinessException(TradingErrorCode.INVALID_ORDER)
-                    Reservation(cents = cents.longValueExact(), referencePrice = price)
+                    Reservation(cents = cents.longValueExact(), referencePrice = reference)
                 } else {
                     val reserved = BigDecimal.valueOf(amount!!, 2)
                         .divide(price.multiply(BigDecimal.ONE - buffer), 6, RoundingMode.CEILING)
                     if (reserved > MAX_QUANTITY) throw BusinessException(TradingErrorCode.INVALID_ORDER)
-                    Reservation(quantity = reserved, referencePrice = price)
+                    Reservation(quantity = reserved, referencePrice = reference)
                 }
             }
         }
@@ -216,6 +244,16 @@ class TradingService(
             reports.findLatestPrices(listOf(symbol))[symbol]?.price?.setScale(6, RoundingMode.HALF_UP)
                 ?.takeIf { it.signum() > 0 } ?: throw BusinessException(TradingErrorCode.PRICE_UNAVAILABLE)
         }!!
+    }
+
+    private fun immediateBar(symbol: String, session: MarketSession?, now: Instant): LatestBar? {
+        if (session == null || now < session.openAt) return null
+        val newest = now.truncatedTo(ChronoUnit.MINUTES).minus(properties.minuteBar.delayMinutes, ChronoUnit.MINUTES)
+        if (newest < session.openAt) return null
+        val oldest = maxOf(session.openAt, newest.minus(properties.minuteBar.lateArrivalMinutes, ChronoUnit.MINUTES))
+        return fills.latestBar(symbol, oldest, newest, now)?.takeIf {
+            !it.halted && (it.splitCleared || !isSplitSuspected(it.dayOpen, it.previousClose, properties.fill.splitGuardRatio))
+        }
     }
 
     fun getOrder(accountId: Long, clientOrderId: UUID): OrderResponse =
@@ -273,25 +311,32 @@ class TradingService(
     fun getQuote(symbol: String): QuoteResponse {
         val ticker = symbol.uppercase()
         val now = clock.instant()
-        val price = reports.findLatestPrices(listOf(ticker))[ticker]
         val (publicationId, grade) = reports.findLatestGrade(ticker, now)
-        // 지금 접수하면 체결될 분봉과, 그 분봉이 지연 수집되는 시각
-        val eligibleFrom = eligibleFrom(now)
-        val fillBarAt = marketSessions.findFirstByCloseAtAfterOrderByOpenAt(eligibleFrom)?.let { maxOf(eligibleFrom, it.openAt) }
+        // 지금 접수하면 체결될 분봉과, 그 분봉이 지연 수집되는 시각. 즉시 체결이면 확정은 지금이다
+        val session = marketSessions.findFirstByCloseAtAfterOrderByOpenAt(now)
+        val immediate = immediateBar(ticker, session, now)
+        val price = if (immediate == null) reports.findLatestPrices(listOf(ticker))[ticker] else null
+        val eligibleFrom = eligibleFrom(session, now)
+        val fillBarAt = immediate?.barAt
+            ?: marketSessions.findFirstByCloseAtAfterOrderByOpenAt(eligibleFrom)?.let { maxOf(eligibleFrom, it.openAt) }
         return QuoteResponse(
             symbol = ticker,
-            delayedPrice = price?.price,
-            barAt = price?.barAt,
+            delayedPrice = immediate?.price ?: price?.price,
+            barAt = immediate?.barAt ?: price?.barAt,
             priceSource = when {
+                immediate != null || price?.barAt != null -> "MINUTE_BAR"
                 price == null -> "NONE"
-                price.barAt != null -> "MINUTE_BAR"
                 else -> "DAILY_CLOSE"
             },
             grade = grade?.let(Grade::valueOf),
             publicationId = publicationId,
             halted = fills.isHalted(ticker),
             estimatedFillBarAt = fillBarAt,
-            estimatedConfirmAt = fillBarAt?.plus(properties.minuteBar.settlementDelayMinutes, ChronoUnit.MINUTES),
+            estimatedConfirmAt = if (immediate != null) {
+                now
+            } else {
+                fillBarAt?.plus(properties.minuteBar.settlementDelayMinutes, ChronoUnit.MINUTES)
+            },
         )
     }
 
@@ -308,7 +353,10 @@ class TradingService(
         return MinuteBarsResponse(ticker, window, bars)
     }
 
-    private fun eligibleFrom(acceptedAt: Instant): Instant = acceptedAt.truncatedTo(ChronoUnit.MINUTES).plusSeconds(60)
+    private fun eligibleFrom(session: MarketSession?, acceptedAt: Instant): Instant {
+        val delayed = acceptedAt.minus(properties.minuteBar.delayMinutes, ChronoUnit.MINUTES).truncatedTo(ChronoUnit.MINUTES).plusSeconds(60)
+        return session?.let { maxOf(delayed, it.openAt) } ?: delayed
+    }
 
     // 가격을 모르면 평가손익은 0이다
     private fun unrealizedCents(lot: ReportLot, price: BigDecimal?): Long {
@@ -322,10 +370,10 @@ class TradingService(
     private fun returnRate(pnlCents: Long, costCents: Long): Double? =
         if (costCents == 0L) null else pnlCents.toDouble() / costCents
 
-    // 장중 접수는 체결 가능 시각까지, 장외 접수는 그 뒤 첫 개장까지. 주문 시각 기준이라 마감 뒤에 다시 열리지 않는다
     private fun cancelDeadline(eligibleFrom: Instant): Instant {
-        val session = marketSessions.findFirstByCloseAtAfterOrderByOpenAt(eligibleFrom) ?: return eligibleFrom
-        return maxOf(eligibleFrom, session.openAt)
+        val session = marketSessions.findFirstByCloseAtAfterOrderByOpenAt(eligibleFrom)
+        val fillBarAt = session?.let { maxOf(eligibleFrom, it.openAt) } ?: eligibleFrom
+        return fillBarAt.plus(properties.minuteBar.delayMinutes, ChronoUnit.MINUTES)
     }
 
     private companion object {
